@@ -354,12 +354,43 @@ class MacDraftTests(unittest.TestCase):
 
         def create(args, **kwargs):
             feed.releases.append({"id": 11, "tag_name": MAC_TAG, "draft": True, "prerelease": False, "assets": []})
-            return subprocess.CompletedProcess(args, 1)
+            return subprocess.CompletedProcess(args, 1, stderr=b"HTTP 422: Validation Failed: tag already exists")
 
         with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
                 self.assertRaisesRegex(RuntimeError, r"gh release create failed with exit 1\. The draft mac-bridge-v0\.20\.6 "
-                                                     r"\(id 11\) was created and can be deleted"):
+                                                     r"\(id 11\) was created and can be deleted") as refused:
             draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+        self.assertIn("gh's stderr, last 500 bytes: HTTP 422: Validation Failed: tag already exists", str(refused.exception))
+
+    def test_a_failed_create_whose_partial_release_is_published_says_do_not_delete(self):
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            feed.releases.append({"id": 12, "tag_name": MAC_TAG, "draft": False, "prerelease": False, "assets": []})
+            return subprocess.CompletedProcess(args, 1, stderr=b"boom")
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(RuntimeError, r"The release mac-bridge-v0\.20\.6 \(id 12\) is published; do NOT delete it"):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
+    def test_a_failed_create_with_an_unreadable_destination_names_the_tag_and_drops_the_query_error(self):
+        state = {"created": False}
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            state["created"] = True
+            return subprocess.CompletedProcess(args, 1, stderr=b"create failed")
+
+        def request(method, path, payload=None):
+            if state["created"] and "releases?" in path:
+                raise RuntimeError("secret response body from GitHub")
+            return feed(method, path, payload)
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(RuntimeError, r"could not be checked for a leftover draft \(tag mac-bridge-v0\.20\.6\)") as refused:
+            draft(TAG, self.out, request, create, platform=MAC_PLATFORM)
+        self.assertNotIn("secret response body", str(refused.exception))
+        self.assertIn("gh's stderr, last 500 bytes: create failed", str(refused.exception))
 
     def test_a_failed_create_with_no_draft_left_says_so(self):
         feed = FakeFeed()
@@ -461,9 +492,10 @@ class AttachDetachTests(unittest.TestCase):
                     {"id": 4, "tag_name": TAG_TARGET, "draft": target_draft, "prerelease": False, "assets": target_assets}]
         return FakeFeed(releases=releases, latest=latest)
 
-    def uploader(self, feed, log, after=None, fail_on=None):
+    def uploader(self, feed, log, after=None, fail_on=None, fail_after=None):
         """gh's rules: a name that exists is refused unless --clobber. --clobber removes the old asset first, and then the upload
-        can still fail (fail_on names the upload that fails), so the old asset is gone and the new one is missing."""
+        can still fail: fail_on fails before anything lands (the old asset is gone with --clobber); fail_after lands the asset and
+        then reports failure, as gh can."""
         def upload(repository, tag, path, clobber=False):
             name, data = Path(path).name, Path(path).read_bytes()
             release = feed.release(tag)
@@ -474,15 +506,17 @@ class AttachDetachTests(unittest.TestCase):
                 raise RuntimeError("gh release upload failed with exit 1: network")
             self.blobs[300 + len(log)] = data
             feed.add_asset(tag, name, data, 300 + len(log))
+            if name == fail_after:
+                raise RuntimeError("gh release upload failed after the asset landed")
             log.append((name, clobber))
             if after:
                 after(feed)
         return upload
 
-    def attach(self, feed, log=None, after=None, replace=False, fail_on=None, folder="attach", download=None):
+    def attach(self, feed, log=None, after=None, replace=False, fail_on=None, folder="attach", download=None, fail_after=None):
         log = [] if log is None else log
         result = attach_mac(TAG, TAG_TARGET, self.folder / folder, feed, download or self.download,
-                            self.uploader(feed, log, after, fail_on), replace=replace)
+                            self.uploader(feed, log, after, fail_on, fail_after), replace=replace)
         return result, log
 
     def deletes(self, feed):
@@ -552,6 +586,34 @@ class AttachDetachTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pre-existing asset changed") as refused:
             self.attach(feed, after=drift)
         self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}, {BRIDGE_FEED}", str(refused.exception))
+
+    def test_a_feed_that_landed_and_still_reported_failure_is_listed_as_present(self):
+        old_zip = b"previous Mac archive"
+        old_feed = latest_mac_yml("0.19.0", OLD_ZIP, base64.b64encode(hashlib.sha512(old_zip).digest()).decode("ascii"),
+                                  len(old_zip), "2026-11-20T00:00:00.000Z").encode()
+        feed = self.feed(target_assets=self.target_assets([(OLD_ZIP, old_zip, 210), (BRIDGE_FEED, old_feed, 211)]))
+        with self.assertRaisesRegex(ValueError, "may be live or missing") as refused:
+            self.attach(feed, replace=True, fail_after=BRIDGE_FEED)
+        message = str(refused.exception)
+        # The new feed is there even though gh reported failure: the read-back lists it, so the owner does not mistake it for missing.
+        self.assertIn(f"Bridge assets on {TAG_TARGET} now: {BRIDGE_ZIP}, {BRIDGE_FEED}.", message)
+        names = {a["name"]: a["digest"] for a in feed.release(TAG_TARGET)["assets"]}
+        self.assertEqual(names[BRIDGE_FEED], "sha256:" + sha256(self.feed_bytes))
+
+    def test_an_upload_failure_with_an_unreadable_target_says_the_listing_is_unverified(self):
+        feed = self.feed()
+        state = {"failed": False}
+
+        def upload(repository, tag, path, clobber=False):
+            state["failed"] = True
+            raise RuntimeError("network")
+
+        def request(method, path, payload=None):
+            if state["failed"] and "releases?" in path:
+                raise RuntimeError("the target cannot be read")
+            return feed(method, path, payload)
+        with self.assertRaisesRegex(ValueError, r"unverified \(the target could not be re-read; this run started none\)"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "attach", request, self.download, upload)
 
     def test_latest_moving_after_the_archive_upload_aborts_before_the_feed_and_names_the_archive(self):
         def move(feed_now):
@@ -647,12 +709,13 @@ class AttachDetachTests(unittest.TestCase):
         old_feed = latest_mac_yml("0.19.0", OLD_ZIP, base64.b64encode(hashlib.sha512(old_zip).digest()).decode("ascii"),
                                   len(old_zip), "2026-11-20T00:00:00.000Z").encode()
         feed = self.feed(target_assets=self.target_assets([(OLD_ZIP, old_zip, 210), (BRIDGE_FEED, old_feed, 211)]))
-        with self.assertRaisesRegex(ValueError, "may be MISSING from the target") as refused:
+        with self.assertRaisesRegex(ValueError, "The feed may be live or missing") as refused:
             self.attach(feed, replace=True, fail_on=BRIDGE_FEED)
         message = str(refused.exception)
-        self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}.", message)
-        self.assertIn("re-run replace-mac", message)
-        self.assertIn("whichever it is", message)
+        self.assertIn(f"Bridge assets on {TAG_TARGET} now: {BRIDGE_ZIP}.", message)
+        self.assertIn("Re-run replace-mac", message)
+        self.assertIn("recovers either way", message)
+        self.assertNotIn("MISSING", message)
         names = [a["name"] for a in feed.release(TAG_TARGET)["assets"]]
         self.assertIn(BRIDGE_ZIP, names)
         self.assertNotIn(BRIDGE_FEED, names)

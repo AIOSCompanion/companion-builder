@@ -425,6 +425,8 @@ def _leftover(plan, value, found):
     tag = plan.draft_tag.format(v=value)
     if found is None:
         return f"The draft {tag} may have been created but was not found; check the destination's releases page for it"
+    if found.get("draft") is False:
+        return f"The release {tag} (id {found.get('id')}) is published; do NOT delete it"
     return f"The draft {tag} (id {found.get('id')}) was created and can be deleted in the destination's releases page"
 
 
@@ -452,18 +454,21 @@ def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM, do
         result = create(args, env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
         if result.returncode:
             # gh can fail after it has made the draft: look for one, and name it, so that the owner can delete it.
+            tail = (result.stderr or b"")[-500:].decode("utf-8", errors="replace")
             try:
                 partial = releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform))
             except Exception:
+                # The query error is dropped on purpose: it can carry GitHub's response. The tag is named so the owner can check.
                 raise RuntimeError(f"gh release create failed with exit {result.returncode}; the destination could not be checked "
-                                   "for a leftover draft") from None
+                                   f"for a leftover draft (tag {plan.draft_tag.format(v=value)}). gh's stderr, last 500 bytes: "
+                                   f"{tail}") from None
             if len(partial) == 1:
                 note = _leftover(plan, value, partial[0])
             elif partial:
                 note = "More than one release carries the tag; check the destination's releases page"
             else:
                 note = "No draft was left behind."
-            raise RuntimeError(f"gh release create failed with exit {result.returncode}. {note}")
+            raise RuntimeError(f"gh release create failed with exit {result.returncode}. {note}. gh's stderr, last 500 bytes: {tail}")
         found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)))
         if found is None or found.get("draft") is not True or found.get("prerelease") is not False:
             raise ValueError("The created release is not an unpublished draft. " + _leftover(plan, value, found))
@@ -558,6 +563,18 @@ def _left(target_tag, uploaded, message):
     return FeedLeftBehind(f"{message}. Assets this run left on {target_tag}: {left}. {CLEANUP}")
 
 
+def _after_failure(target_tag, request, names, uploaded, message):
+    """The error for a failed write. gh can fail after it has written, so the target is read back and the bridge names actually
+    there are listed. If the target cannot be read, the uploads this run started are listed, marked unverified."""
+    try:
+        release = _published_release(target_tag, request)
+        present = {item.get("name") for item in release.get("assets", [])}
+        listing = ", ".join(name for name in names if name in present) or "none"
+    except Exception:
+        listing = f"unverified (the target could not be re-read; this run started {', '.join(uploaded) or 'none'})"
+    return FeedLeftBehind(f"{message}. Bridge assets on {target_tag} now: {listing}. {CLEANUP}")
+
+
 def _still_latest(target_tag, request, uploaded):
     """Re-checks, immediately before a write, that the target is still the latest published release."""
     try:
@@ -580,7 +597,8 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
     Either way the draft's assets are downloaded and checked against GitHub's digests first. The archive goes up before the feed,
     and the latest release is re-checked before each upload, so a move aborts before the feed. After the uploads, every
     pre-existing asset (the feed, in replace mode, excepted) must keep its digest. Any failure after a write starts raises
-    FeedLeftBehind, which names what was left on the target."""
+    FeedLeftBehind, which names what was left on the target. A change to the target between a read and a write cannot be prevented;
+    the post-upload check detects a changed pre-existing asset digest, and reports it."""
     value = bridge_version(tag)
     zip_name, feed_name = expected_names(value, PLATFORMS[MAC_PLATFORM].bridge)
     names = [zip_name, feed_name]
@@ -634,13 +652,12 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
                 upload(BRIDGE_DESTINATION, target_tag, out / name, clobber=clobber_feed and name == feed_name)
             except Exception as error:
                 if name == feed_name and clobber_feed:
-                    raise _left(target_tag, uploaded,
-                                f"The feed upload failed ({type(error).__name__}). With --clobber, gh may have failed before it "
-                                f"removed the old feed or after the new one landed, so {feed_name} may be MISSING from the target. "
-                                f"To recover, re-run replace-mac with the same TAG and TARGET_TAG, whichever it is: the archive "
-                                f"is already there with the draft's digest, and the re-run uploads the feed again") \
-                        from None
-                raise _left(target_tag, uploaded, f"An upload failed ({type(error).__name__})") from None
+                    raise _after_failure(
+                        target_tag, request, names, uploaded,
+                        f"The feed upload failed ({type(error).__name__}). The feed may be live or missing: gh may have failed "
+                        f"before it removed the old feed, or after the new one landed. Re-run replace-mac with the same TAG and "
+                        f"TARGET_TAG; it recovers either way") from None
+                raise _after_failure(target_tag, request, names, uploaded, f"An upload failed ({type(error).__name__})") from None
             uploaded.append(name)
         after = _asset_digests(_still_latest(target_tag, request, uploaded))
         for name, recorded in before.items():
