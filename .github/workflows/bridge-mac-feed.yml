@@ -34,7 +34,7 @@ jobs:
     if: github.repository == 'AIOSCompanion/companion-builder' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release-signing
-    timeout-minutes: 20
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash

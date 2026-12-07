@@ -332,7 +332,8 @@ class MacDraftTests(unittest.TestCase):
             feed.latest = "v0.20.6"
             return subprocess.CompletedProcess(args, 0)
 
-        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "latest published release changed"):
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(ValueError, f"latest published release changed.*{MAC_TAG} \\(id 7\\) was created and can be deleted"):
             draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
 
     def test_a_created_release_that_is_not_a_draft_is_refused(self):
@@ -348,6 +349,19 @@ class MacDraftTests(unittest.TestCase):
         with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "published release already carries"):
             draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
 
+    def test_a_created_draft_that_is_a_prerelease_names_the_draft_by_tag_and_id(self):
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            paths = [Path(a) for a in args if os.path.isfile(a)]
+            feed.releases.append({"id": 8, "tag_name": MAC_TAG, "draft": True, "prerelease": True,
+                                  "assets": [asset(p.name, p.read_bytes(), 80 + i) for i, p in enumerate(paths)]})
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(ValueError, r"not an unpublished draft.*draft mac-bridge-v0\.20\.6 \(id 8\) was created"):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
     def test_a_draft_asset_whose_digest_differs_from_the_output_is_refused(self):
         feed = FakeFeed()
 
@@ -357,7 +371,8 @@ class MacDraftTests(unittest.TestCase):
                                   "assets": [asset(p.name, b"tampered", 90 + i) for i, p in enumerate(paths)]})
             return subprocess.CompletedProcess(args, 0)
 
-        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "does not match the verified output"):
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(ValueError, r"does not match the verified output.*draft mac-bridge-v0\.20\.6 \(id 9\) was created"):
             draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
 
     def test_the_draft_is_refused_without_the_publishing_credential(self):
@@ -424,13 +439,17 @@ class AttachDetachTests(unittest.TestCase):
                     {"id": 4, "tag_name": TAG_TARGET, "draft": target_draft, "prerelease": False, "assets": target_assets}]
         return FakeFeed(releases=releases, latest=latest)
 
-    def uploader(self, feed, log, after=None):
+    def uploader(self, feed, log, after=None, fail_on=None):
+        """gh's rules: a name that exists is refused unless --clobber. --clobber removes the old asset first, and then the upload
+        can still fail (fail_on names the upload that fails), so the old asset is gone and the new one is missing."""
         def upload(repository, tag, path, clobber=False):
             name, data = Path(path).name, Path(path).read_bytes()
             release = feed.release(tag)
             if any(a["name"] == name for a in release["assets"]) and not clobber:
                 raise RuntimeError("gh release upload failed with exit 1: asset exists")
             release["assets"] = [a for a in release["assets"] if a["name"] != name]
+            if name == fail_on:
+                raise RuntimeError("gh release upload failed with exit 1: network")
             self.blobs[300 + len(log)] = data
             feed.add_asset(tag, name, data, 300 + len(log))
             log.append((name, clobber))
@@ -438,10 +457,10 @@ class AttachDetachTests(unittest.TestCase):
                 after(feed)
         return upload
 
-    def attach(self, feed, log=None, after=None, replace=False):
+    def attach(self, feed, log=None, after=None, replace=False, fail_on=None, folder="attach", download=None):
         log = [] if log is None else log
-        result = attach_mac(TAG, TAG_TARGET, self.folder / "attach", feed, self.download, self.uploader(feed, log, after),
-                            replace=replace)
+        result = attach_mac(TAG, TAG_TARGET, self.folder / folder, feed, download or self.download,
+                            self.uploader(feed, log, after, fail_on), replace=replace)
         return result, log
 
     def deletes(self, feed):
@@ -562,10 +581,49 @@ class AttachDetachTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "replace needs an existing latest-mac.yml"):
             self.attach(self.feed(), replace=True)
 
-    def test_replace_refuses_a_zip_name_the_target_already_holds(self):
-        feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, b"same version", 210), (BRIDGE_FEED, b"feed", 211)]))
-        with self.assertRaisesRegex(ValueError, "replace needs a new version"):
-            self.attach(feed, replace=True)
+    def test_replace_refuses_an_archive_with_this_name_and_other_bytes(self):
+        feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, b"same name, other bytes", 210), (BRIDGE_FEED, b"feed", 211)]))
+        log = []
+        with self.assertRaisesRegex(ValueError, "not the draft's; nothing uploaded"):
+            self.attach(feed, log=log, replace=True)
+        self.assertEqual(log, [])
+
+    def test_replace_recovers_when_the_archive_is_there_with_the_draft_digest_and_the_feed_is_not(self):
+        feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 210)]))
+        result, log = self.attach(feed, replace=True)
+        self.assertEqual(log, [(BRIDGE_FEED, False)])
+        self.assertTrue(result["recovered"])
+        self.assertIsNone(result["replaced"])
+        names = {a["name"]: a["digest"] for a in feed.release(TAG_TARGET)["assets"]}
+        self.assertEqual(names[BRIDGE_FEED], "sha256:" + sha256(self.feed_bytes))
+
+    def test_a_clobber_upload_that_fails_says_the_feed_is_missing_and_a_rerun_recovers_it(self):
+        old_zip = b"previous Mac archive"
+        old_feed = latest_mac_yml("0.19.0", OLD_ZIP, base64.b64encode(hashlib.sha512(old_zip).digest()).decode("ascii"),
+                                  len(old_zip), "2026-11-20T00:00:00.000Z").encode()
+        feed = self.feed(target_assets=self.target_assets([(OLD_ZIP, old_zip, 210), (BRIDGE_FEED, old_feed, 211)]))
+        with self.assertRaisesRegex(ValueError, "is MISSING from the target") as refused:
+            self.attach(feed, replace=True, fail_on=BRIDGE_FEED)
+        message = str(refused.exception)
+        self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}.", message)
+        self.assertIn("re-run replace-mac", message)
+        names = [a["name"] for a in feed.release(TAG_TARGET)["assets"]]
+        self.assertIn(BRIDGE_ZIP, names)
+        self.assertNotIn(BRIDGE_FEED, names)
+        # The re-run the message names: the archive is there with the draft's digest, so only the feed is uploaded.
+        result, log = self.attach(feed, replace=True, folder="attach-again")
+        self.assertEqual(log, [(BRIDGE_FEED, False)])
+        self.assertTrue(result["recovered"])
+
+    def test_a_failure_while_checking_after_the_uploads_still_names_what_was_left(self):
+        def lose_a_digest(feed_now):
+            for item in feed_now.release(TAG_TARGET)["assets"]:
+                if item["name"] == BRIDGE_ZIP:
+                    item["digest"] = None
+        feed = self.feed()
+        with self.assertRaisesRegex(ValueError, "The check after the uploads failed") as refused:
+            self.attach(feed, after=lose_a_digest)
+        self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}, {BRIDGE_FEED}", str(refused.exception))
 
     def test_detach_removes_the_feed_first_then_the_archive_and_nothing_else(self):
         feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 401), (BRIDGE_FEED, self.feed_bytes, 402)]))
@@ -621,6 +679,30 @@ class AttachDetachTests(unittest.TestCase):
         self.assertEqual(self.deletes(feed), [])
 
 
+    def test_a_failed_delete_names_what_was_already_removed(self):
+        feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 401), (BRIDGE_FEED, self.feed_bytes, 402)]))
+
+        def request(method, path, payload=None):
+            if method == "DELETE" and path.endswith("/401"):
+                raise RuntimeError("boom")
+            return feed(method, path, payload)
+        with self.assertRaisesRegex(ValueError, "Deleting Companion-0.20.6-arm64-mac.zip failed.*already removed: latest-mac.yml"):
+            detach_mac(TAG, TAG_TARGET, request, self.download)
+
+    def test_detach_checks_github_s_recorded_size_before_downloading_the_archive(self):
+        feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 401), (BRIDGE_FEED, self.feed_bytes, 402)]))
+        zip_entry = next(a for a in feed.release(TAG_TARGET)["assets"] if a["name"] == BRIDGE_ZIP)
+        zip_entry["size"] = len(self.zip_bytes) + 1
+
+        def download(repository, asset_id, path):
+            if asset_id == 401:
+                raise AssertionError("the archive must not be downloaded when its recorded size differs")
+            self.download(repository, asset_id, path)
+        with self.assertRaisesRegex(ValueError, "does not match the archive it names \\(size\\); nothing removed"):
+            detach_mac(TAG, TAG_TARGET, feed, download)
+        self.assertEqual(self.deletes(feed), [])
+
+
 class FeedEntriesTests(unittest.TestCase):
     def test_the_real_0_18_0_feed_is_read_in_full(self):
         feed = feed_entries(REAL_0_18_0_FEED)
@@ -633,6 +715,17 @@ class FeedEntriesTests(unittest.TestCase):
     def test_the_bridge_own_feed_is_read(self):
         feed = feed_entries(latest_yml_bytes(b"zip").decode())
         self.assertEqual(feed["files"], [{"url": BRIDGE_ZIP, "sha512": feed["sha512"], "size": "3"}])
+
+    def test_a_feed_that_repeats_a_top_level_key_is_refused_by_name(self):
+        doubled = REAL_0_18_0_FEED.replace("path: Companion-0.18.0-arm64-mac.zip\n",
+                                           "path: Companion-0.18.0-arm64-mac.zip\npath: Companion-0.19.0-arm64-mac.zip\n")
+        with self.assertRaisesRegex(ValueError, "repeats the top-level key path"):
+            feed_entries(doubled)
+
+    def test_a_feed_that_repeats_a_key_inside_one_entry_is_refused_by_name(self):
+        doubled = REAL_0_18_0_FEED.replace("  size: 537999875\n", "  size: 537999875\n  size: 1\n", 1)
+        with self.assertRaisesRegex(ValueError, "repeats the key size in one entry"):
+            feed_entries(doubled)
 
     def test_a_feed_without_a_version_or_with_an_entry_missing_its_size_is_refused(self):
         with self.assertRaisesRegex(ValueError, "not a readable feed"):
@@ -687,9 +780,34 @@ class MacRunnerCheckTests(unittest.TestCase):
         return run
 
     def check(self, runner, identifier="com.aios.companion", short=VALUE):
-        return bridge_mac_check.check(self.folder / "bridge", VALUE, work=self.folder / "work", runner=runner,
-                                      download=lambda work, run: Path(work) / "old.zip",
-                                      extract=self.extract(identifier, short))
+        # The fixture archive is not the public 0.18.0 zip, so the pinned-archive check is exercised on its own below.
+        with patch.object(bridge_mac_check, "pinned_old_zip", lambda path: None):
+            return bridge_mac_check.check(self.folder / "bridge", VALUE, work=self.folder / "work", runner=runner,
+                                          download=lambda work, run: Path(work) / "old.zip",
+                                          extract=self.extract(identifier, short))
+
+    def test_an_old_zip_that_is_not_the_pinned_archive_stops_before_any_extract(self):
+        def small_download(work, runner):
+            path = Path(work) / "old.zip"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"not the public archive")
+            return path
+
+        def extract_must_not_run(*args):
+            raise AssertionError("nothing may be extracted from an archive that is not the pinned one")
+        with self.assertRaisesRegex(RuntimeError, "not the pinned archive"):
+            bridge_mac_check.check(self.folder / "bridge", VALUE, work=self.folder / "work", runner=self.runner(),
+                                   download=small_download, extract=extract_must_not_run)
+
+    def test_the_pinned_check_compares_size_and_sha512_of_the_file(self):
+        path = self.folder / "archive.zip"
+        path.write_bytes(b"abc")
+        sha = base64.b64encode(hashlib.sha512(b"abc").digest()).decode("ascii")
+        bridge_mac_check.pinned_old_zip(path, sha512=sha, size=3)
+        with self.assertRaisesRegex(RuntimeError, "size"):
+            bridge_mac_check.pinned_old_zip(path, sha512=sha, size=4)
+        with self.assertRaisesRegex(RuntimeError, "sha512"):
+            bridge_mac_check.pinned_old_zip(path, sha512=base64.b64encode(hashlib.sha512(b"abd").digest()).decode("ascii"), size=3)
 
     def test_every_check_passes_and_the_new_app_is_checked_against_the_old_requirement(self):
         results, requirement = self.check(self.runner())
@@ -841,7 +959,8 @@ class CarryOverTests(unittest.TestCase):
 
     def test_digest_drift_on_the_carried_zip_refuses_the_draft_and_creates_nothing(self):
         assets, contents = self.healthy()
-        assets[1] = asset(BRIDGE_ZIP, b"recorded-by-github-differs", 2)
+        # Same length as the served archive, other bytes: only the digest can tell them apart (a size would be caught first).
+        assets[1] = asset(BRIDGE_ZIP, b"\x00" * len(self.zip_bytes), 2)
         feed = self.latest(assets)
         with self.assertRaisesRegex(ValueError, "does not match the digest"):
             self.draft_windows(feed, contents, created={})
@@ -903,6 +1022,15 @@ class CarryOverTests(unittest.TestCase):
         contents = {1: self.win_feed, 2: self.zip_bytes, 3: self.feed_bytes}
         with self.assertRaisesRegex(ValueError, "collide"):
             bridge_release.mac_feed_carryover({"assets": assets}, carry, {BRIDGE_ZIP}, serve(contents))
+
+    def test_a_carried_feed_with_a_repeated_path_refuses_the_draft(self):
+        doubled = self.feed_bytes.decode().replace("path:", "path: Companion-0.19.0-arm64-mac.zip\npath:", 1).encode()
+        assets = [asset("latest.yml", self.win_feed, 1), asset(BRIDGE_ZIP, self.zip_bytes, 2), asset(BRIDGE_FEED, doubled, 3)]
+        contents = {1: self.win_feed, 2: self.zip_bytes, 3: doubled}
+        feed = self.latest(assets)
+        with self.assertRaisesRegex(ValueError, "repeats the top-level key path"):
+            self.draft_windows(feed, contents, created={})
+        self.assertFalse([r for r in feed.releases if r["tag_name"] == "v0.21.0"])
 
     def test_a_mac_draft_never_carries_anything_over(self):
         assets, contents = self.healthy()
@@ -998,10 +1126,11 @@ class MacWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["action"]["options"], ["attach", "replace", "detach"])
         job = self.FEED["jobs"]["mac-feed"]
         self.assertEqual(job["environment"], "release-signing")
+        self.assertEqual(job["timeout-minutes"], 60)  # a 540 MB download, hash and upload
         self.assertIn("github.ref == 'refs/heads/main'", job["if"])
         self.assertEqual(self.FEED["permissions"], {"contents": "read"})
 
-    def test_the_feed_workflow_uses_the_publishing_token_only_in_its_two_steps_and_never_publishes(self):
+    def test_the_feed_workflow_uses_the_publishing_token_only_in_its_three_steps_and_never_publishes(self):
         text = (ROOT / ".github/workflows/bridge-mac-feed.yml").read_text(encoding="utf-8")
         steps = self.FEED["jobs"]["mac-feed"]["steps"]
         holders = [s for s in steps if "PUBLISH_RELEASES_TOKEN" in str(s.get("env", {}))]

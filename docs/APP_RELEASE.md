@@ -225,8 +225,8 @@ is not in that feed, so the bridge puts the Go Mac build into it. No build happe
 2. `mac-pack` (no network, no credential) writes exactly two files: `Companion-<v>-arm64-mac.zip`, a byte-identical copy of the
    archive, and `latest-mac.yml` in electron-updater's format: one relative `url`, its `sha512` and `size`, `path`, `sha512`,
    `releaseDate`, and `minimumSystemVersion: 21.0.0`, the value the 0.18.0 feed carries.
-3. The check (`scripts/bridge_mac_check.py`, read-only token, no signing or publishing credential) reads the public 0.18.0 zip and
-   requires that the bridge app satisfies 0.18.0's designated requirement, has the same bundle identifier and the feed's version as
+3. The check (`scripts/bridge_mac_check.py`, read-only token, no signing or publishing credential) reads the public 0.18.0 zip, fails
+   closed unless its size and sha512 are the pinned values from the 0.18.0 feed, and then requires that the bridge app satisfies 0.18.0's designated requirement, has the same bundle identifier and the feed's version as
    its `CFBundleShortVersionString`, passes `codesign --verify --strict --deep`, Gatekeeper (`spctl`) and `xcrun stapler validate`.
    It prints PASS/FAIL lines and the public requirement only.
 4. `draft-mac` creates a draft release tagged `mac-bridge-v<v>`, titled `Mac bridge <v>`. It never uses `v<v>`, so a Windows bridge
@@ -238,10 +238,14 @@ its own: it would become the latest release and the Windows `latest.yml` would d
 `bridge-mac-feed.yml` (dispatch only, `release-signing` approval) with `target_tag` = the repository's current latest published
 release. The actions:
 - `attach` adds the zip, then `latest-mac.yml`, and refuses any name the target already holds.
-- `replace` adds the new zip and replaces `latest-mac.yml` (`--clobber`). The old zip is kept, so a rollback stays possible. The
-  result names the replaced feed's archive, sha512 and size.
+- `replace` adds the new zip and replaces `latest-mac.yml` with `--clobber`, which removes the old feed before it uploads. The old
+  zip is kept, but no command re-points the feed back to it: the result names the replaced feed's archive, sha512 and size, so the
+  owner can restore that feed by hand (the feed's text is not kept). If the feed upload fails after the old feed was removed, the
+  message says the feed is missing; re-running `replace` then uploads the feed alone, because the archive is already there with the
+  draft's digest.
 - `detach` removes this version's feed first, then its zip, and nothing else. It accepts any published target, so an orphan left
-  by an interrupted attach can be cleaned up. A feed that names another archive is left alone.
+  by an interrupted attach can be cleaned up. A feed that names another archive is left alone. A feed is removed only when its
+  sha512 and size match the archive it names, which is checked against GitHub's recorded size before the download.
 
 Before each upload, the target is re-checked as the latest release, so a move aborts before the feed is uploaded. A failure after
 an upload says which assets this run left on the target, and to remove them with `detach`.

@@ -264,6 +264,7 @@ def feed_entries(text):
     version = path = top = None
     files = []
     current = None
+    top_keys = set()
     for raw in text.splitlines():
         line = raw.rstrip()
         if not line.strip() or line == "files:":
@@ -274,10 +275,15 @@ def feed_entries(text):
             files.append(current)
         elif current is not None and line.startswith(" ") and ": " in stripped:
             key, _, value = stripped.partition(": ")
+            if key in current:
+                raise ValueError(f"latest-mac.yml repeats the key {key} in one entry")
             current[key] = value
         else:
             current = None
             key, _, value = line.partition(": ")
+            if key in top_keys:
+                raise ValueError(f"latest-mac.yml repeats the top-level key {key}")
+            top_keys.add(key)
             if key == "version":
                 version = value
             elif key == "path":
@@ -325,12 +331,16 @@ def mac_feed_carryover(latest, carry, windows_names, download=_raw_download):
     names = [zip_name, feed_name]
     if set(names) & set(windows_names):
         raise ValueError("The Mac carry-over would collide with a Windows output")
+    if str(assets[zip_name].get("size")) != entry["size"]:
+        raise ValueError("The latest release's latest-mac.yml does not carry the archive's sha512 and size")
     _download_verified(BRIDGE_DESTINATION, assets, [zip_name], carry, download)
     zip_path = Path(carry) / zip_name
     if zip_path.is_symlink() or not zipfile.is_zipfile(zip_path):
         raise ValueError("The latest release's Mac archive is not a zip")
     if sha512_b64(zip_path) != entry["sha512"] or str(zip_path.stat().st_size) != entry["size"]:
         raise ValueError("The latest release's latest-mac.yml does not carry the archive's sha512 and size")
+    # The carried feed is re-read from the folder it is copied from, so the bytes that go up are the bytes that parse.
+    feed_entries((Path(carry) / feed_name).read_text(encoding="utf-8"))
     return names
 
 
@@ -410,6 +420,14 @@ def _bridge_tag_names(tag, platform):
     return {PLATFORMS[platform].draft_tag.format(v=bridge_version(tag))}
 
 
+def _leftover(plan, value, found):
+    """Names the draft this run created, by tag and id, so that the owner can delete it. The refusal text goes to the sealed log."""
+    tag = plan.draft_tag.format(v=value)
+    if found is None:
+        return f"The draft {tag} may have been created but was not found; check the destination's releases page for it"
+    return f"The draft {tag} (id {found.get('id')}) was created and can be deleted in the destination's releases page"
+
+
 def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM, download=_raw_download):
     """Creates the bridge draft. Refused when the destination already has this tag (draft or published) or is not the expected repo.
 
@@ -436,13 +454,13 @@ def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM, do
             raise RuntimeError(f"gh release create failed with exit {result.returncode}")
         found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)))
         if found is None or found.get("draft") is not True or found.get("prerelease") is not False:
-            raise ValueError("The created release is not an unpublished draft")
+            raise ValueError("The created release is not an unpublished draft. " + _leftover(plan, value, found))
         assets = {item["name"]: item for item in found.get("assets", [])}
         for name, path in shipped.items():
             if name not in assets or assets[name].get("size") != path.stat().st_size or assets[name].get("digest") != "sha256:" + digest(path):
-                raise ValueError(f"Draft asset {name} does not match the verified output")
+                raise ValueError(f"Draft asset {name} does not match the verified output. " + _leftover(plan, value, found))
         if request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest").get("tag_name") != latest_before:
-            raise ValueError("The latest published release changed during the draft")
+            raise ValueError("The latest published release changed during the draft. " + _leftover(plan, value, found))
         return {"draft_id": found.get("id"), "assets": sorted(assets)}
 
 
@@ -519,10 +537,13 @@ CLEANUP = ("To remove them, run the bridge-mac-feed workflow with action detach 
            "then the archive, and nothing else.")
 
 
+class FeedLeftBehind(ValueError):
+    """Raised once a write to the target has started, or the target has moved: the message names every asset this run left there."""
+
+
 def _left(target_tag, uploaded, message):
-    """A failure after an upload: the message names every asset this run left on the target, and how to remove them."""
     left = ", ".join(uploaded) if uploaded else "none"
-    return ValueError(f"{message}. Assets this run left on {target_tag}: {left}. {CLEANUP}")
+    return FeedLeftBehind(f"{message}. Assets this run left on {target_tag}: {left}. {CLEANUP}")
 
 
 def _still_latest(target_tag, request, uploaded):
@@ -536,12 +557,18 @@ def _still_latest(target_tag, request, uploaded):
 def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload=_gh_upload, replace=False):
     """Puts this version's Mac bridge assets on the target, which must be the current latest published release.
 
-    attach (default): refuses any name the target already holds. replace: the target must already hold a latest-mac.yml, and the
-    archive must be a new name; the new feed replaces the old one with --clobber. The old archive is never deleted, so a rollback
-    stays possible, and the replaced feed's sha512 and size are returned for it. Either way the draft's assets are downloaded and
-    checked against GitHub's digests first; the archive goes up before the feed, and the latest release is re-checked before each
-    upload, so a move aborts before the feed. After the uploads, every pre-existing asset (the feed, in replace mode, excepted)
-    must keep its digest. Any failure after an upload names what was left on the target."""
+    attach (default): refuses any name the target already holds.
+
+    replace: the target must hold a latest-mac.yml, and this version's archive must not be on it yet. The new archive is uploaded,
+    then the new feed with --clobber. gh's --clobber removes the old feed before it uploads, so an upload that fails leaves the
+    target with no feed. Recovery: when this version's archive is already on the target with the draft's digest, replace uploads
+    the feed alone, whether or not a feed is there. The old archive is kept, but no command re-points the feed back to it. The
+    replaced feed's archive, sha512 and size are returned so the owner can restore that feed by hand (its text is not kept).
+
+    Either way the draft's assets are downloaded and checked against GitHub's digests first. The archive goes up before the feed,
+    and the latest release is re-checked before each upload, so a move aborts before the feed. After the uploads, every
+    pre-existing asset (the feed, in replace mode, excepted) must keep its digest. Any failure after a write starts raises
+    FeedLeftBehind, which names what was left on the target."""
     value = bridge_version(tag)
     zip_name, feed_name = expected_names(value, PLATFORMS[MAC_PLATFORM].bridge)
     names = [zip_name, feed_name]
@@ -549,67 +576,81 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
     target = _published_latest(target_tag, request)
     before = _asset_digests(target)
     items = {item["name"]: item for item in target.get("assets", [])}
-    if replace:
-        if feed_name not in before:
-            raise ValueError("replace needs an existing latest-mac.yml on the target; use attach for the first Mac bridge")
-        if zip_name in before:
-            raise ValueError("The target already holds this version's Mac archive; replace needs a new version")
-    elif set(names) & set(before):
-        raise ValueError("The target already has an asset with one of the Mac bridge's names; use replace to change the feed")
     found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, MAC_PLATFORM)))
     if found is None or found.get("draft") is not True:
         raise ValueError("No Mac bridge draft exists for this version")
     draft_assets = {item["name"]: item for item in found.get("assets", [])}
     if sorted(draft_assets) != sorted(names):
         raise ValueError(f"The Mac bridge draft must carry exactly {sorted(names)}")
+    recovering = False
+    if replace:
+        if zip_name in before:
+            if before[zip_name] != draft_assets[zip_name]["digest"]:
+                raise ValueError("The target holds an archive with this version's name that is not the draft's; nothing uploaded")
+            recovering = True
+        elif feed_name not in before:
+            raise ValueError("replace needs an existing latest-mac.yml on the target; use attach for the first Mac bridge")
+    elif set(names) & set(before):
+        raise ValueError("The target already has an asset with one of the Mac bridge's names; use replace to change the feed")
     out = Path(out)
     if out.exists() and any(out.iterdir()):
         raise ValueError("The attach folder must be empty")
     out.mkdir(parents=True, exist_ok=True)
     replaced = None
     with tempfile.TemporaryDirectory() as prior:
-        if replace:
+        if replace and feed_name in before:
             _download_verified(BRIDGE_DESTINATION, items, [feed_name], prior, download)
             previous = feed_entries((Path(prior) / feed_name).read_text(encoding="utf-8"))
             entry = _entry_for(previous, previous["path"])
             replaced = {"archive": previous["path"], "sha512": entry["sha512"], "size": entry["size"]}
         _download_verified(BRIDGE_DESTINATION, draft_assets, names, out, download)
         verify_outputs(out, value, platform=MAC_PLATFORM)
+    to_upload = [feed_name] if recovering else names
+    clobber_feed = replace and feed_name in before
     uploaded = []
     try:
-        for name in names:
+        for name in to_upload:
             _still_latest(target_tag, request, uploaded)
-            upload(BRIDGE_DESTINATION, target_tag, out / name, clobber=replace and name == feed_name)
+            try:
+                upload(BRIDGE_DESTINATION, target_tag, out / name, clobber=clobber_feed and name == feed_name)
+            except Exception as error:
+                if name == feed_name and clobber_feed:
+                    raise _left(target_tag, uploaded,
+                                f"The feed upload failed ({type(error).__name__}) after --clobber removed the old feed, so "
+                                f"{feed_name} is MISSING from the target. To recover, re-run replace-mac with the same TAG and "
+                                f"TARGET_TAG: the archive is already there with the draft's digest, so only the feed is uploaded") \
+                        from None
+                raise _left(target_tag, uploaded, f"An upload failed ({type(error).__name__})") from None
             uploaded.append(name)
-    except ValueError:
+        after = _asset_digests(_still_latest(target_tag, request, uploaded))
+        for name, recorded in before.items():
+            if replace and name == feed_name:
+                continue
+            if after.get(name) != recorded:
+                raise _left(target_tag, uploaded, f"A pre-existing asset changed during the attach: {name}")
+        for name in names:
+            if after.get(name) != "sha256:" + digest(out / name):
+                raise _left(target_tag, uploaded, f"{name} on the target is not the verified asset")
+    except FeedLeftBehind:
         raise
     except Exception as error:
-        raise _left(target_tag, uploaded, f"An upload failed ({type(error).__name__})") from None
-    after = _asset_digests(_still_latest(target_tag, request, uploaded))
-    for name, recorded in before.items():
-        if replace and name == feed_name:
-            continue
-        if after.get(name) != recorded:
-            raise _left(target_tag, uploaded, f"A pre-existing asset changed during the attach: {name}")
-    for name in names:
-        if after.get(name) != "sha256:" + digest(out / name):
-            raise _left(target_tag, uploaded, f"{name} on the target is not the verified asset")
-    return {"attached": names, "kept": sorted(before), "replaced": replaced}
+        raise _left(target_tag, uploaded, f"The check after the uploads failed ({type(error).__name__}: {error})") from None
+    return {"attached": to_upload, "kept": sorted(before), "replaced": replaced, "recovered": recovering}
 
 
 def detach_mac(tag, target_tag, request=api, download=_raw_download):
     """Removes this version's Mac bridge assets from the target: the feed first, then the archive.
 
     The target may be any published release: an orphan of a raced attach sits on a release that is no longer the latest. The feed
-    is removed only when it names this version's archive, and that archive's sha512 and size match the feed (the archive is
-    downloaded and checked). A feed that names another archive is left alone, and so is every asset other than these two."""
+    is removed only when it names this version's archive, and that archive's size (GitHub's record, checked before the download)
+    and sha512 match the feed. A feed that names another archive is left alone, and so is every asset other than these two. A
+    failed delete says which assets were already removed."""
     value = bridge_version(tag)
     zip_name, feed_name = expected_names(value, PLATFORMS[MAC_PLATFORM].bridge)
     _check_destination(request)
     target = _published_release(target_tag, request)
     before = _asset_digests(target)
     items = {item["name"]: item for item in target.get("assets", [])}
-    removed = []
     with tempfile.TemporaryDirectory() as work:
         feed_goes = False
         if feed_name in before:
@@ -618,20 +659,26 @@ def detach_mac(tag, target_tag, request=api, download=_raw_download):
             if feed["path"] == zip_name:
                 if zip_name not in before:
                     raise ValueError("The feed names this version's archive, which the target does not hold; nothing removed")
-                _download_verified(BRIDGE_DESTINATION, items, [zip_name], work, download)
                 entry = _entry_for(feed, zip_name)
+                if str(items[zip_name].get("size")) != entry["size"]:
+                    raise ValueError("The feed does not match the archive it names (size); nothing removed")
+                _download_verified(BRIDGE_DESTINATION, items, [zip_name], work, download)
                 zip_path = Path(work) / zip_name
                 if sha512_b64(zip_path) != entry["sha512"] or str(zip_path.stat().st_size) != entry["size"]:
                     raise ValueError("The feed does not match the archive it names; nothing removed")
                 feed_goes = True
-        if feed_goes:
-            request("DELETE", f"repos/{BRIDGE_DESTINATION}/releases/assets/{items[feed_name]['id']}")
-            removed.append(feed_name)
-        if zip_name in before:
-            request("DELETE", f"repos/{BRIDGE_DESTINATION}/releases/assets/{items[zip_name]['id']}")
-            removed.append(zip_name)
-    if not removed:
+    steps = ([feed_name] if feed_goes else []) + ([zip_name] if zip_name in before else [])
+    if not steps:
         raise ValueError("The target holds nothing for this Mac bridge version; nothing to detach")
+    removed = []
+    for name in steps:
+        try:
+            request("DELETE", f"repos/{BRIDGE_DESTINATION}/releases/assets/{items[name]['id']}")
+        except Exception as error:
+            done = ", ".join(removed) if removed else "none"
+            raise ValueError(f"Deleting {name} failed ({type(error).__name__}); already removed: {done}. Nothing else was touched") \
+                from None
+        removed.append(name)
     after = _asset_digests(_published_release(target_tag, request))
     if any(name in after for name in removed):
         raise ValueError("A detached asset is still on the target")
@@ -672,7 +719,8 @@ def main(argv=None):
             print(f"Attached Mac bridge assets: {result['attached']}; kept {len(result['kept'])} existing asset(s) unchanged")
         elif command == "replace-mac":
             result = attach_mac(env.get("TAG", ""), env.get("TARGET_TAG", ""), env["BRIDGE_ATTACH_DIR"], replace=True)
-            print(f"Replaced the Mac feed: {result['attached']}; previous archive kept: {result['replaced']['archive']}")
+            previous = result["replaced"]["archive"] if result["replaced"] else "none (recovery: the archive was already there)"
+            print(f"Replaced the Mac feed: uploaded {result['attached']}; previous archive kept: {previous}")
         elif command == "detach-mac":
             result = detach_mac(env.get("TAG", ""), env.get("TARGET_TAG", ""))
             print(f"Detached Mac bridge assets: {result['detached']}")

@@ -11,6 +11,8 @@ captured and never printed, so a failure names the check and nothing else.
     python -I -B scripts/bridge_mac_check.py --bridge-dir DIR --version X.Y.Z [--work DIR]
 """
 import argparse
+import base64
+import hashlib
 import plistlib
 import re
 import shutil
@@ -23,6 +25,21 @@ OLD_REPOSITORY = "AIOSCompanion/aios-companion-releases"
 OLD_TAG = "v0.18.0"
 OLD_ZIP = "Companion-0.18.0-arm64-mac.zip"
 DESIGNATED = re.compile(r"^designated => (.+)$", re.MULTILINE)
+# The 0.18.0 archive as the 0.18.0 feed records it (latest-mac.yml, public). The downloaded zip must be this one before anything is
+# extracted from it: the designated requirement is read from it, so a different archive would be compared with the wrong app.
+OLD_SHA512 = "wV9w1RKKgb3eHsU2YaYMSfEVy+N/R0P2na1E8KRHcFOfxWNTDUCEKFI1i3chNA9lzKuMUKabL2eF5cHP1xomJw=="
+OLD_SIZE = 537999875
+
+
+def pinned_old_zip(path, sha512=OLD_SHA512, size=OLD_SIZE):
+    """Fails closed unless the file is the pinned 0.18.0 archive: its size, and its sha512 (base64), as the 0.18.0 feed records them."""
+    path = Path(path)
+    if path.stat().st_size != size:
+        raise RuntimeError("the downloaded 0.18.0 zip is not the pinned archive (size)")
+    with open(path, "rb") as source:
+        digest = base64.b64encode(hashlib.file_digest(source, "sha512").digest()).decode("ascii")
+    if digest != sha512:
+        raise RuntimeError("the downloaded 0.18.0 zip is not the pinned archive (sha512)")
 
 
 def run(args):
@@ -86,7 +103,8 @@ def check(bridge_dir, version, work=None, runner=run, download=download_old, ext
     results = []
     try:
         old_zip = download(work, runner)
-        results.append(("public 0.18.0 zip downloaded", True))
+        pinned_old_zip(old_zip)
+        results.append(("public 0.18.0 zip downloaded and pinned", True))
         old_app = extract(old_zip, work, "old", runner)
         requirement = designated_requirement(old_app, runner)
         results.append(("designated requirement read from 0.18.0", True))
