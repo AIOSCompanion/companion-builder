@@ -7,6 +7,7 @@ import base64
 import contextlib
 import copy
 import datetime as dt
+import gzip
 import hashlib
 import io
 import json
@@ -112,7 +113,8 @@ class FakeFeed:
             return {"full_name": self.repo, "id": 1, "private": False, "archived": False, "disabled": False,
                     "owner": {"login": "AIOSCompanion"}, "visibility": "public", "permissions": {"push": True}}
         if path.startswith(f"repos/{self.repo}/releases/latest"):
-            return {"tag_name": self.latest}
+            current = next((r for r in self.releases if r["tag_name"] == self.latest), None)
+            return {"tag_name": self.latest, **({"assets": copy.deepcopy(current["assets"])} if current else {})}
         if path.startswith(f"repos/{self.repo}/releases?"):
             return copy.deepcopy(self.releases)
         raise AssertionError(f"unexpected GET {path}")
@@ -611,6 +613,154 @@ class MacRunnerCheckTests(unittest.TestCase):
             code = bridge_mac_check.main(["--bridge-dir", str(self.folder), "--version", VALUE])
         self.assertEqual(code, 1)
         self.assertNotIn("secret", out.getvalue())
+
+
+WIN_VALUE = "0.21.0"
+
+
+def windows_outputs(folder, value):
+    """A Windows bridge's three outputs, as the Windows build writes them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"Companion-Setup-x64-{value}.exe"
+    installer = b"windows-installer-bytes"
+    (folder / name).write_bytes(installer)
+    (folder / f"{name}.blockmap").write_bytes(gzip.compress(json.dumps(
+        {"version": 2, "files": [{"name": "file", "offset": 0, "checksums": ["AAAA"], "sizes": [1]}]}).encode()))
+    sha = base64.b64encode(hashlib.sha512(installer).digest()).decode("ascii")
+    (folder / "latest.yml").write_text(f"version: {value}\nfiles:\n  - url: {name}\n    sha512: {sha}\n    size: {len(installer)}\n"
+                                       f"path: {name}\nsha512: {sha}\nreleaseDate: '2026-12-07T00:00:00.000Z'\n", encoding="utf-8")
+    return folder
+
+
+def serve(contents):
+    """A download that serves the given bytes per asset id; a digest that differs from these bytes is drift."""
+    def download(repository, asset_id, path):
+        Path(path).write_bytes(contents[asset_id])
+    return download
+
+
+def windows_creating(feed, created):
+    def create(args, **kwargs):
+        created.setdefault("calls", []).append(args)
+        paths = [Path(a) for a in args if Path(a).is_file()]
+        # Recorded here, while the files exist: a carry-over folder is removed once draft() returns.
+        created["names"] = [p.name for p in paths]
+        created["files"] = {p.name: p.read_bytes() for p in paths}
+        feed.releases.append({"id": 70, "tag_name": args[3], "draft": True, "prerelease": False,
+                              "assets": [asset(p.name, p.read_bytes(), 700 + i) for i, p in enumerate(paths)]})
+        return subprocess.CompletedProcess(args, 0)
+    return create
+
+
+class CarryOverTests(unittest.TestCase):
+    """A Windows draft carries the Mac feed of the current latest release over, so publishing it keeps latest-mac.yml."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.zip_bytes = app_zip_bytes()
+        self.feed_bytes = latest_yml_bytes(self.zip_bytes)
+        self.win_feed = b"windows-latest-yml"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def latest(self, assets):
+        return FakeFeed(releases=[published("v0.20.0", assets=assets)], latest="v0.20.0")
+
+    def draft_windows(self, feed, contents, created=None):
+        created = {} if created is None else created
+        out = windows_outputs(self.folder / "win", WIN_VALUE)
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}):
+            result = draft("v0.21.0", out, feed, windows_creating(feed, created), download=serve(contents))
+        return result, created
+
+    def healthy(self):
+        assets = [asset("latest.yml", self.win_feed, 1), asset(BRIDGE_ZIP, self.zip_bytes, 2), asset(BRIDGE_FEED, self.feed_bytes, 3)]
+        return assets, {1: self.win_feed, 2: self.zip_bytes, 3: self.feed_bytes}
+
+    def test_the_windows_draft_carries_the_mac_pair_over_with_the_zip_before_the_feed(self):
+        assets, contents = self.healthy()
+        result, created = self.draft_windows(self.latest(assets), contents)
+        names = created["names"]
+        self.assertEqual(names[-2:], [BRIDGE_ZIP, BRIDGE_FEED])
+        self.assertEqual(sorted(names[:-2]), sorted(p.name for p in (self.folder / "win").iterdir()))
+        self.assertEqual(created["files"][BRIDGE_ZIP], self.zip_bytes)
+        self.assertEqual(created["files"][BRIDGE_FEED], self.feed_bytes)
+        self.assertIn(BRIDGE_ZIP, result["assets"])
+        self.assertIn(BRIDGE_FEED, result["assets"])
+
+    def test_a_latest_release_without_a_mac_feed_leaves_the_windows_draft_exactly_as_before(self):
+        assets = [asset("latest.yml", self.win_feed, 1)]
+
+        def no_download(*args):
+            raise AssertionError("nothing is downloaded when there is no Mac feed")
+
+        out = windows_outputs(self.folder / "win", WIN_VALUE)
+        created = {}
+        feed = self.latest(assets)
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}):
+            draft("v0.21.0", out, feed, windows_creating(feed, created), download=no_download)
+        self.assertEqual(sorted(created["names"]), sorted(p.name for p in out.iterdir()))
+
+    def test_digest_drift_on_the_carried_zip_refuses_the_draft_and_creates_nothing(self):
+        assets, contents = self.healthy()
+        assets[1] = asset(BRIDGE_ZIP, b"recorded-by-github-differs", 2)
+        feed = self.latest(assets)
+        with self.assertRaisesRegex(ValueError, "does not match the digest"):
+            self.draft_windows(feed, contents, created={})
+        self.assertFalse([r for r in feed.releases if r["tag_name"] == "v0.21.0"])
+
+    def test_a_feed_that_names_a_zip_the_release_does_not_hold_refuses_the_draft(self):
+        assets = [asset("latest.yml", self.win_feed, 1), asset(BRIDGE_FEED, self.feed_bytes, 3)]
+        contents = {1: self.win_feed, 3: self.feed_bytes}
+        feed = self.latest(assets)
+        with self.assertRaisesRegex(ValueError, "does not hold"):
+            self.draft_windows(feed, contents, created={})
+        self.assertFalse([r for r in feed.releases if r["tag_name"] == "v0.21.0"])
+
+    def test_a_feed_whose_sha512_is_not_the_zips_refuses_the_draft(self):
+        wrong = latest_mac_yml(VALUE, BRIDGE_ZIP, base64.b64encode(hashlib.sha512(b"other").digest()).decode("ascii"),
+                               len(self.zip_bytes), "2026-12-07T09:30:00.000Z").encode()
+        assets = [asset("latest.yml", self.win_feed, 1), asset(BRIDGE_ZIP, self.zip_bytes, 2), asset(BRIDGE_FEED, wrong, 3)]
+        contents = {1: self.win_feed, 2: self.zip_bytes, 3: wrong}
+        feed = self.latest(assets)
+        with self.assertRaisesRegex(ValueError, "does not carry the archive's sha512"):
+            self.draft_windows(feed, contents, created={})
+        self.assertFalse([r for r in feed.releases if r["tag_name"] == "v0.21.0"])
+
+    def test_a_malformed_mac_feed_refuses_the_draft(self):
+        assets = [asset("latest.yml", self.win_feed, 1), asset(BRIDGE_FEED, b"not a feed", 3)]
+        contents = {1: self.win_feed, 3: b"not a feed"}
+        with self.assertRaisesRegex(ValueError, "electron-updater shape"):
+            self.draft_windows(self.latest(assets), contents, created={})
+
+    def test_a_name_that_collides_with_a_windows_output_is_refused(self):
+        carry = self.folder / "carry"
+        carry.mkdir()
+        assets = [asset("latest.yml", self.win_feed, 1), asset(BRIDGE_ZIP, self.zip_bytes, 2), asset(BRIDGE_FEED, self.feed_bytes, 3)]
+        contents = {1: self.win_feed, 2: self.zip_bytes, 3: self.feed_bytes}
+        with self.assertRaisesRegex(ValueError, "collide"):
+            bridge_release.mac_feed_carryover({"assets": assets}, carry, {BRIDGE_ZIP}, serve(contents))
+
+    def test_a_mac_draft_never_carries_anything_over(self):
+        assets, contents = self.healthy()
+        feed = self.latest(assets)
+        out = write_mac_pack(self.folder / "mac")
+        created = {}
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}):
+            draft(TAG, out, feed, windows_creating(feed, created), platform=MAC_PLATFORM,
+                  download=lambda *a: self.fail("no carry for the Mac draft"))
+        self.assertEqual(sorted(created["names"]), sorted([BRIDGE_ZIP, BRIDGE_FEED]))
+
+
+def write_mac_pack(folder):
+    """A verified Mac output (the zip and feed the pack writes), for a draft under test."""
+    inp = folder.parent / "mac-in"
+    stage_mac_input(inp)
+    env = {"TAG": TAG, "BRIDGE_INPUT_DIR": str(inp), "BRIDGE_OUT_DIR": str(folder)}
+    mac_pack(env, now=STAMP)
+    return folder
 
 
 class MacWorkflowTests(unittest.TestCase):

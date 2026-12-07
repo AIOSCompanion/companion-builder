@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from typing import NamedTuple
 
@@ -56,10 +57,13 @@ MAC_MINIMUM_SYSTEM = "21.0.0"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 REPOSITORY = re.compile(r"AIOSCompanion/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 TARGET_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+MAC_ZIP = re.compile(r"Companion-([0-9]+\.[0-9]+\.[0-9]+)-arm64-mac\.zip")
 NOTES = ("Bridge installer for the Go app, drafted by the release builder. Not published: the owner publishes it, and the "
          "electron-updater feed only serves a published release.")
 MAC_NOTES = ("Mac bridge for the Go app: the Go release's signed, notarised zip with a latest-mac.yml, drafted by the release "
-             "builder. Not published, and not the latest release. The owner attaches it to the current latest release.")
+             "builder. Not published, and not the latest release. The owner attaches it to the current latest release. "
+             "Old conversation history stays on disk (~/Library/Application Support/Companion) and is imported in a later "
+             "release; keep that folder.")
 
 
 class Platform(NamedTuple):
@@ -243,6 +247,41 @@ def _verify_mac_outputs(out, value):
     return {name: out / name for name in (zip_name, feed_name)}
 
 
+def _download_verified(repository, assets, names, out, download):
+    """Downloads the named assets into out, and checks each against GitHub's recorded sha256 digest. Shared by attach and carry-over."""
+    for name in names:
+        download(repository, assets[name]["id"], Path(out) / name)
+        if assets[name].get("digest") != "sha256:" + digest(Path(out) / name):
+            raise ValueError(f"{name} does not match the digest GitHub recorded for it")
+
+
+def mac_feed_carryover(latest, carry, windows_names, download=_raw_download):
+    """The Mac feed the current latest release holds, copied and verified into carry, so that a new Windows draft carries it over.
+
+    Returns [zip, feed] (zip first, feed last), or [] when the latest release has no latest-mac.yml: then nothing changes. The
+    feed is read first; then only the zip it names is taken. Both are checked against GitHub's digests, and the zip and feed
+    against the Mac output rules. Anything that fails raises, so the caller creates no draft (fail closed)."""
+    assets = {item["name"]: item for item in latest.get("assets", []) if isinstance(item, dict) and isinstance(item.get("name"), str)}
+    feed_name = MAC_ASSETS[1]
+    if feed_name not in assets:
+        return []
+    _download_verified(BRIDGE_DESTINATION, assets, [feed_name], carry, download)
+    feed = parse_latest((Path(carry) / feed_name).read_text(encoding="utf-8"), extra=("minimumSystemVersion",))
+    match = MAC_ZIP.fullmatch(feed["path"])
+    if not match or feed["file"]["url"] != feed["path"]:
+        raise ValueError("The latest release's latest-mac.yml does not name a Mac bridge archive")
+    value = match[1]
+    zip_name = expected_names(value, (MAC_ASSETS[0],))[0]
+    if zip_name not in assets:
+        raise ValueError("The latest release's latest-mac.yml names an archive the release does not hold")
+    names = [zip_name, feed_name]
+    if set(names) & set(windows_names):
+        raise ValueError("The Mac carry-over would collide with a Windows output")
+    _download_verified(BRIDGE_DESTINATION, assets, [zip_name], carry, download)
+    _verify_mac_outputs(carry, value)
+    return names
+
+
 def verify_outputs(out, value, platform=GO_PLATFORM):
     """The outputs agree with each other and with electron-updater's format; any other file is refused."""
     if platform == MAC_PLATFORM:
@@ -319,33 +358,40 @@ def _bridge_tag_names(tag, platform):
     return {PLATFORMS[platform].draft_tag.format(v=bridge_version(tag))}
 
 
-def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM):
-    """Creates the bridge draft. Refused when the destination already has this tag (draft or published) or is not the expected repo."""
+def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM, download=_raw_download):
+    """Creates the bridge draft. Refused when the destination already has this tag (draft or published) or is not the expected repo.
+
+    A Windows draft also carries over the Mac feed of the current latest release, when it has one (mac_feed_carryover), so that
+    publishing it does not remove latest-mac.yml from the feed. Any failure in that carry-over refuses the draft."""
     value = bridge_version(tag)
     plan = PLATFORMS[platform]
     _check_destination(request)
-    latest_before = request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest").get("tag_name")
+    latest_release = request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest")
+    latest_before = latest_release.get("tag_name")
     if releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)):
         raise ValueError("The bridge destination already has a release for this version; delete that draft first")
     files = verify_outputs(out, value, platform=platform)
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         raise ValueError("The publishing credential is required to create the draft")
-    args = ["gh", "release", "create", plan.draft_tag.format(v=value), "--draft", "--repo", BRIDGE_DESTINATION,
-            "--title", plan.title.format(v=value), "--notes", plan.notes, *[str(path) for path in files.values()]]
-    result = create(args, env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
-    if result.returncode:
-        raise RuntimeError(f"gh release create failed with exit {result.returncode}")
-    found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)))
-    if found is None or found.get("draft") is not True or found.get("prerelease") is not False:
-        raise ValueError("The created release is not an unpublished draft")
-    assets = {item["name"]: item for item in found.get("assets", [])}
-    for name, path in files.items():
-        if name not in assets or assets[name].get("size") != path.stat().st_size or assets[name].get("digest") != "sha256:" + digest(path):
-            raise ValueError(f"Draft asset {name} does not match the verified output")
-    if request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest").get("tag_name") != latest_before:
-        raise ValueError("The latest published release changed during the draft")
-    return {"draft_id": found.get("id"), "assets": sorted(assets)}
+    with tempfile.TemporaryDirectory() as carry_dir:
+        carried = mac_feed_carryover(latest_release, carry_dir, set(files), download) if platform == GO_PLATFORM else []
+        shipped = {**files, **{name: Path(carry_dir) / name for name in carried}}
+        args = ["gh", "release", "create", plan.draft_tag.format(v=value), "--draft", "--repo", BRIDGE_DESTINATION,
+                "--title", plan.title.format(v=value), "--notes", plan.notes, *[str(path) for path in shipped.values()]]
+        result = create(args, env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
+        if result.returncode:
+            raise RuntimeError(f"gh release create failed with exit {result.returncode}")
+        found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)))
+        if found is None or found.get("draft") is not True or found.get("prerelease") is not False:
+            raise ValueError("The created release is not an unpublished draft")
+        assets = {item["name"]: item for item in found.get("assets", [])}
+        for name, path in shipped.items():
+            if name not in assets or assets[name].get("size") != path.stat().st_size or assets[name].get("digest") != "sha256:" + digest(path):
+                raise ValueError(f"Draft asset {name} does not match the verified output")
+        if request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest").get("tag_name") != latest_before:
+            raise ValueError("The latest published release changed during the draft")
+        return {"draft_id": found.get("id"), "assets": sorted(assets)}
 
 
 def mac_pack(env, now=None):
@@ -432,10 +478,7 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
     if out.exists() and any(out.iterdir()):
         raise ValueError("The attach folder must be empty")
     out.mkdir(parents=True, exist_ok=True)
-    for name in names:
-        download(BRIDGE_DESTINATION, draft_assets[name]["id"], out / name)
-        if draft_assets[name].get("digest") != "sha256:" + digest(out / name):
-            raise ValueError(f"{name} does not match the digest GitHub recorded for it")
+    _download_verified(BRIDGE_DESTINATION, draft_assets, names, out, download)
     verify_outputs(out, value, platform=MAC_PLATFORM)
     for name in names:
         upload(BRIDGE_DESTINATION, target_tag, out / name)

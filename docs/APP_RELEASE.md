@@ -243,23 +243,28 @@ Action `detach` removes only those two assets again.
 Not automated: an updater run of 0.18.0 against the bridge on macOS. The Windows bridge has one (`scripts/bridge_e2e.py`); the Mac
 path has none, so the one-Mac test below is the check before the owner attaches.
 
-**One-Mac test (publishes nothing to the feed).**
+**Carry-over.** A Windows bridge draft copies the Mac feed of the current latest release (its `latest-mac.yml` and the zip it
+names, zip first) into the new draft, so publishing that draft does not remove the Mac feed. If that feed fails verification, no
+Windows draft is created.
 
-1. Fetch the draft's zip with the owner's `gh` login (a repository writer can read a draft):
-   `gh release download mac-bridge-v<v> --repo AIOSCompanion/aios-companion-releases --pattern Companion-<v>-arm64-mac.zip`.
-2. Run the designated-requirement check first, before any install:
-   `codesign -d -r- /Applications/Companion.app` (note the `designated =>` text), then unpack the new zip with `ditto -x -k` to a
-   scratch folder and run `codesign --verify --strict --deep -R="<that text>" <scratch>/Companion.app`, then
-   `spctl --assess --type execute -vv <scratch>/Companion.app` and `xcrun stapler validate <scratch>/Companion.app`.
-3. Copy-install test: quit Companion 0.18.0; back up `~/Library/Application Support/Companion`; replace `/Applications/Companion.app`
-   with the new app; launch it; confirm the conversations and memory from before are still there. This proves the new build opens the
-   0.18.0 user data. It does not prove that the updater installs it.
-4. Updater mechanism (optional, on a copy): a packaged 0.18.0 app reads its feed from `Contents/Resources/app-update.yml`. Pointing it
-   at a local `http://127.0.0.1` feed means editing that file, and editing a file inside a signed bundle invalidates the signature.
-   So do it only on a copy, never on `/Applications`. Such a run shows that the updater downloads and parses this feed format and
-   that the archive's hash checks pass on the copy. It does not show that the signed production app accepts the swap, that the
-   GitHub feed serves the file, or how Squirrel.Mac treats the original signature; step 2 covers the signature side. I have not
-   verified whether 0.18.0 accepts an environment override for its feed URL; check before relying on one.
+**One-Mac checklist (publishes nothing to the feed).** Use a Mac on 0.18.0 and the draft's zip
+(`gh release download mac-bridge-v<v> --repo AIOSCompanion/aios-companion-releases --pattern Companion-<v>-arm64-mac.zip`).
+Before step 1, check the designated requirement: `codesign -d -r- /Applications/Companion.app`, then
+`codesign --verify --strict --deep -R="<that text>"` on the new app unpacked with `ditto -x -k`. Record each item as pass, fail, or notes.
+
+1. Back up `~/Library/Application Support/Companion` first. Notes:
+2. Quit 0.18.0, replace `/Applications/Companion.app` with the new app, launch. Is a "bring over your conversations" import offer shown?
+   If the old runtime is missing, what is the exact message (expected `legacy_app_missing`)? Record the text:
+3. Do settings, API keys and memories show?
+4. Is the old data folder still intact afterwards (compare with the backup)?
+5. Does sign-in work, and does the Go app start without the old Electron files?
+
+Old conversation history stays on disk (`~/Library/Application Support/Companion`) and is imported in a later release; keep that folder.
+
+Updater mechanism (optional, on a copy only): pointing a packaged 0.18.0 at a local feed means editing its `app-update.yml`, which
+invalidates the bundle signature. Such a run proves that the updater parses this feed and that the hash checks pass on the copy. It
+does not prove that the signed app accepts the swap, that the GitHub feed serves the file, or how Squirrel.Mac treats the original
+signature. I have not verified whether 0.18.0 accepts an environment override for its feed URL.
 
 ## Before the first release
 
