@@ -1,0 +1,703 @@
+"""The Mac bridge: the copy-and-feed pack, the receipt gate, the draft guards, the attach/detach guards and the owner-gated workflows.
+
+The Windows bridge's tests are in test_bridge_release.py and are not changed by this module. Everything here runs on fakes: no
+network, no gh, no macOS tool. The runner check (bridge_mac_check.py) is exercised through its injected runner.
+"""
+import base64
+import contextlib
+import copy
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import patch
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import bridge_mac_check
+import bridge_release
+from app_release_artifacts import RECEIPTS
+from bridge_release import (BRIDGE_DESTINATION, MAC_PLATFORM, attach_mac, detach_mac, draft, fetch, latest_mac_yml, mac_pack,
+                            parse_latest, verify_outputs)
+
+TAG = "v0.20.6"
+TAG_TARGET = "v0.18.0"
+VALUE = "0.20.6"
+ZIP = "Companion_0.20.6_darwin_arm64.zip"
+SUMS = "SHA256SUMS-darwin-arm64.txt"
+RECEIPT = RECEIPTS["darwin-arm64"][1]
+BRIDGE_ZIP = "Companion-0.20.6-arm64-mac.zip"
+BRIDGE_FEED = "latest-mac.yml"
+MAC_TAG = "mac-bridge-v0.20.6"
+STAMP = dt.datetime(2026, 12, 7, 9, 30, 0, tzinfo=dt.timezone.utc)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def app_zip_bytes(payload=b"signed-app-binary"):
+    """A zip holding one .app, the shape the Go pipeline's Mac archive has."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Companion.app/Contents/Info.plist", "<plist/>")
+        archive.writestr("Companion.app/Contents/MacOS/Companion", payload)
+    return buffer.getvalue()
+
+
+def receipt_json(tag=TAG, platform="darwin-arm64", signing="signed-notarized", version=None, assets=None):
+    value = version or tag[1:]
+    return json.dumps({"schema": 1, "platform": platform, "tag": tag, "version": value, "signing": signing,
+                       "source_sha": "a" * 40, "assets": assets or {}}, indent=2).encode()
+
+
+def mac_go_release(receipts, zip_bytes):
+    """The Go release's draft as GitHub serves it, with GitHub's digests, for a fetch on the Mac platform."""
+    contents = {ZIP: zip_bytes, SUMS: f"{sha256(zip_bytes)}  {ZIP}\n".encode(), **receipts}
+    assets = [{"name": n, "id": i, "digest": "sha256:" + sha256(c)} for i, (n, c) in enumerate(contents.items(), start=10)]
+    release = {"tag_name": TAG, "draft": True, "assets": assets}
+
+    def request(method, path):
+        if "releases?" in path:
+            return [release]
+        raise AssertionError(path)
+
+    def download(repository, asset_id, path):
+        name = next(a["name"] for a in assets if a["id"] == asset_id)
+        Path(path).write_bytes(contents[name])
+
+    return request, download
+
+
+def stage_mac_input(folder, zip_bytes=None, receipt=None, sums=None):
+    """The fetch's output for a Mac release, written as the pack reads it."""
+    zip_bytes = zip_bytes if zip_bytes is not None else app_zip_bytes()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ZIP).write_bytes(zip_bytes)
+    (folder / SUMS).write_text(sums if sums is not None else f"{sha256(zip_bytes)}  {ZIP}\n", encoding="utf-8")
+    (folder / RECEIPT).write_bytes(receipt if receipt is not None else
+                                   receipt_json(assets={ZIP: sha256(zip_bytes), SUMS: "0" * 64}))
+    return folder
+
+
+class FakeFeed:
+    """The feed repository's API: its metadata, the release listing, the latest release, and asset deletion."""
+
+    def __init__(self, releases=(), latest="v0.18.0", repo=BRIDGE_DESTINATION):
+        self.releases = copy.deepcopy(list(releases))
+        self.latest = latest
+        self.repo = repo
+        self.calls = []
+
+    def __call__(self, method, path, payload=None):
+        self.calls.append((method, path))
+        if method == "DELETE" and path.startswith(f"repos/{self.repo}/releases/assets/"):
+            asset_id = int(path.rsplit("/", 1)[1])
+            for release in self.releases:
+                release["assets"] = [a for a in release["assets"] if a["id"] != asset_id]
+            return None
+        if method != "GET":
+            raise AssertionError(f"unexpected {method} {path}")
+        if path == "repos/" + self.repo:
+            return {"full_name": self.repo, "id": 1, "private": False, "archived": False, "disabled": False,
+                    "owner": {"login": "AIOSCompanion"}, "visibility": "public", "permissions": {"push": True}}
+        if path.startswith(f"repos/{self.repo}/releases/latest"):
+            return {"tag_name": self.latest}
+        if path.startswith(f"repos/{self.repo}/releases?"):
+            return copy.deepcopy(self.releases)
+        raise AssertionError(f"unexpected GET {path}")
+
+    def release(self, tag):
+        return next(r for r in self.releases if r["tag_name"] == tag)
+
+    def add_asset(self, tag, name, data, asset_id):
+        self.release(tag)["assets"].append({"id": asset_id, "name": name, "digest": "sha256:" + sha256(data), "size": len(data)})
+
+
+def published(tag, assets=(), release_id=1):
+    return {"id": release_id, "tag_name": tag, "draft": False, "prerelease": False, "assets": list(assets)}
+
+
+def asset(name, data, asset_id):
+    return {"id": asset_id, "name": name, "digest": "sha256:" + sha256(data), "size": len(data)}
+
+
+class MacPackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def pack(self, inp=None, out=None, extra=None):
+        env = {"TAG": TAG, "BRIDGE_INPUT_DIR": str(inp or self.folder / "in"), "BRIDGE_OUT_DIR": str(out or self.folder / "out")}
+        env.update(extra or {})
+        return mac_pack(env, now=STAMP)
+
+    def test_the_output_is_exactly_the_zip_and_the_feed(self):
+        stage_mac_input(self.folder / "in")
+        files = self.pack()
+        self.assertEqual(sorted(p.name for p in (self.folder / "out").iterdir()), sorted([BRIDGE_ZIP, BRIDGE_FEED]))
+        self.assertEqual(sorted(files), sorted([BRIDGE_ZIP, BRIDGE_FEED]))
+
+    def test_the_zip_is_a_byte_identical_copy_of_the_verified_archive(self):
+        zip_bytes = app_zip_bytes(b"the Go release's own signed bytes")
+        stage_mac_input(self.folder / "in", zip_bytes=zip_bytes)
+        self.pack()
+        self.assertEqual((self.folder / "out" / BRIDGE_ZIP).read_bytes(), zip_bytes)
+
+    def test_the_feed_is_the_electron_updater_format_with_a_relative_url(self):
+        zip_bytes = app_zip_bytes()
+        stage_mac_input(self.folder / "in", zip_bytes=zip_bytes)
+        self.pack()
+        text = (self.folder / "out" / BRIDGE_FEED).read_text(encoding="utf-8")
+        loaded = yaml.safe_load(text)
+        self.assertEqual(loaded["version"], VALUE)
+        self.assertEqual(loaded["files"], [{"url": BRIDGE_ZIP, "sha512": loaded["sha512"], "size": len(zip_bytes)}])
+        self.assertEqual(loaded["path"], BRIDGE_ZIP)
+        self.assertEqual(loaded["sha512"], base64.b64encode(hashlib.sha512(zip_bytes).digest()).decode("ascii"))
+        self.assertEqual(loaded["minimumSystemVersion"], "21.0.0")
+        self.assertEqual(loaded["releaseDate"], "2026-12-07T09:30:00.000Z")
+        self.assertNotIn("/", loaded["files"][0]["url"])
+        self.assertEqual(parse_latest(text, extra=("minimumSystemVersion",))["minimumSystemVersion"], "21.0.0")
+
+    def test_an_archive_the_checksum_list_does_not_name_is_refused(self):
+        stage_mac_input(self.folder / "in", sums=f"{'0' * 64}  {ZIP}\n")
+        with self.assertRaisesRegex(ValueError, "checksum list"):
+            self.pack()
+
+    def test_an_archive_that_the_receipt_digest_does_not_match_is_refused(self):
+        zip_bytes = app_zip_bytes()
+        stage_mac_input(self.folder / "in", zip_bytes=zip_bytes, receipt=receipt_json(assets={ZIP: "1" * 64}))
+        with self.assertRaisesRegex(ValueError, "receipt records"):
+            self.pack()
+
+    def test_a_pack_that_holds_a_credential_is_refused(self):
+        stage_mac_input(self.folder / "in")
+        with self.assertRaises(ValueError):
+            self.pack(extra={"PUBLISH_RELEASES_TOKEN": "x"})
+
+    def test_a_pack_makes_no_network_call_and_runs_no_process(self):
+        stage_mac_input(self.folder / "in")
+        with patch.object(bridge_release, "api", side_effect=AssertionError("network")), \
+                patch.object(subprocess, "run", side_effect=AssertionError("process")):
+            self.pack()
+
+    def test_a_non_empty_output_folder_is_refused(self):
+        stage_mac_input(self.folder / "in")
+        (self.folder / "out").mkdir()
+        (self.folder / "out" / "left-over.txt").write_text("x")
+        with self.assertRaises(ValueError):
+            self.pack()
+
+    def test_the_mac_output_rejects_an_extra_file(self):
+        stage_mac_input(self.folder / "in")
+        self.pack()
+        (self.folder / "out" / "payload.zip").write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            verify_outputs(self.folder / "out", VALUE, platform=MAC_PLATFORM)
+
+    def test_the_mac_output_rejects_a_feed_with_the_wrong_minimum_system_version(self):
+        stage_mac_input(self.folder / "in")
+        self.pack()
+        feed = self.folder / "out" / BRIDGE_FEED
+        feed.write_text(feed.read_text().replace("minimumSystemVersion: 21.0.0", "minimumSystemVersion: 99.0.0"))
+        with self.assertRaises(ValueError):
+            verify_outputs(self.folder / "out", VALUE, platform=MAC_PLATFORM)
+
+    def test_the_mac_output_rejects_a_feed_that_does_not_carry_the_archive_hash(self):
+        stage_mac_input(self.folder / "in")
+        self.pack()
+        (self.folder / "out" / BRIDGE_ZIP).write_bytes(app_zip_bytes(b"other bytes of the same kind"))
+        with self.assertRaises(ValueError):
+            verify_outputs(self.folder / "out", VALUE, platform=MAC_PLATFORM)
+
+
+class MacReceiptGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fetch_with(self, receipt, extra_receipts=None):
+        zip_bytes = app_zip_bytes()
+        receipts = {RECEIPT: receipt, **(extra_receipts or {})}
+        request, download = mac_go_release(receipts, zip_bytes)
+        return fetch(TAG, "AIOSCompanion/companion-app-releases", self.folder / "in", request, download, platform=MAC_PLATFORM)
+
+    def test_a_signed_notarised_receipt_for_this_release_is_taken(self):
+        names = self.fetch_with(receipt_json())
+        self.assertEqual(names, [ZIP, RECEIPT, SUMS])
+
+    def test_an_unsigned_receipt_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "signed-notarized"):
+            self.fetch_with(receipt_json(signing="unsigned-test"))
+
+    def test_a_receipt_for_another_platform_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "darwin-arm64"):
+            self.fetch_with(receipt_json(platform="windows-amd64"))
+
+    def test_a_receipt_for_another_tag_is_refused_as_naming_no_release(self):
+        with self.assertRaisesRegex(ValueError, "No Go release receipt names v0.20.6"):
+            self.fetch_with(receipt_json(tag="v0.20.5"))
+
+    def test_a_receipt_whose_version_is_another_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "No Go release receipt names"):
+            self.fetch_with(receipt_json(version="0.20.5"))
+
+    def test_a_windows_receipt_is_never_taken_for_the_mac_release(self):
+        # Only a Windows receipt is published for this tag: the Mac fetch looks only at the Mac receipt names and refuses.
+        zip_bytes = app_zip_bytes()
+        request, download = mac_go_release({"companion-release-windows-amd64.json": receipt_json(platform="windows-amd64")},
+                                           zip_bytes)
+        with self.assertRaisesRegex(ValueError, "No Go release receipt names"):
+            fetch(TAG, "AIOSCompanion/companion-app-releases", self.folder / "in", request, download, platform=MAC_PLATFORM)
+
+    def test_an_unreadable_mac_receipt_is_refused_rather_than_skipped(self):
+        with self.assertRaisesRegex(ValueError, "is not a readable receipt"):
+            self.fetch_with(b"not json")
+
+
+class MacDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.out = self.folder / "out"
+        stage_mac_input(self.folder / "in")
+        env = {"TAG": TAG, "BRIDGE_INPUT_DIR": str(self.folder / "in"), "BRIDGE_OUT_DIR": str(self.out)}
+        mac_pack(env, now=STAMP)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def creating(self, feed, created):
+        def create(args, **kwargs):
+            created["args"] = args
+            paths = [Path(a) for a in args if Path(a).is_file()]
+            feed.releases.append({"id": 7, "tag_name": args[3], "draft": True, "prerelease": False,
+                                  "assets": [asset(p.name, p.read_bytes(), 70 + i) for i, p in enumerate(paths)]})
+            return subprocess.CompletedProcess(args, 0)
+        return create
+
+    def test_the_draft_is_under_the_mac_tag_and_title_and_never_the_version_tag(self):
+        feed, created = FakeFeed(latest="v0.18.0"), {}
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}):
+            result = draft(TAG, self.out, feed, self.creating(feed, created), platform=MAC_PLATFORM)
+        args = created["args"]
+        self.assertEqual(args[3], MAC_TAG)
+        self.assertNotIn("v0.20.6", args)
+        self.assertEqual(args[args.index("--title") + 1], "Mac bridge 0.20.6")
+        self.assertIn("--draft", args)
+        self.assertNotIn("--latest", args)
+        self.assertEqual(result["assets"], sorted([BRIDGE_ZIP, BRIDGE_FEED]))
+        self.assertTrue(all(method == "GET" for method, _ in feed.calls))
+
+    def test_a_mac_draft_already_present_blocks_a_second_one(self):
+        feed = FakeFeed(releases=[{"id": 3, "tag_name": MAC_TAG, "draft": True, "assets": []}])
+        with self.assertRaisesRegex(ValueError, "already has a release"):
+            draft(TAG, self.out, feed, lambda *a, **k: self.fail("must not create"), platform=MAC_PLATFORM)
+
+    def test_a_published_mac_release_blocks_a_new_draft(self):
+        feed = FakeFeed(releases=[published(MAC_TAG)])
+        with self.assertRaisesRegex(ValueError, "already has a release"):
+            draft(TAG, self.out, feed, lambda *a, **k: self.fail("must not create"), platform=MAC_PLATFORM)
+
+    def test_a_windows_draft_for_the_same_version_does_not_block_the_mac_draft(self):
+        feed = FakeFeed(releases=[{"id": 4, "tag_name": "v0.20.6", "draft": True, "assets": []}])
+        created = {}
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}):
+            draft(TAG, self.out, feed, self.creating(feed, created), platform=MAC_PLATFORM)
+        self.assertEqual(created["args"][3], MAC_TAG)
+
+    def test_a_change_to_the_latest_release_during_the_draft_is_refused(self):
+        feed = FakeFeed(latest="v0.18.0")
+
+        def create(args, **kwargs):
+            self.creating(feed, {})(args, **kwargs)
+            feed.latest = "v0.20.6"
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "latest published release changed"):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
+    def test_a_created_release_that_is_not_a_draft_is_refused(self):
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            paths = [Path(a) for a in args if Path(a).is_file()]
+            feed.releases.append({"id": 8, "tag_name": MAC_TAG, "draft": False, "prerelease": False,
+                                  "assets": [asset(p.name, p.read_bytes(), 80 + i) for i, p in enumerate(paths)]})
+            return subprocess.CompletedProcess(args, 0)
+
+        # single_draft refuses a published release under this tag before the draft check runs, so the refusal names that.
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "published release already carries"):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
+    def test_a_draft_asset_whose_digest_differs_from_the_output_is_refused(self):
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            paths = [Path(a) for a in args if Path(a).is_file()]
+            feed.releases.append({"id": 9, "tag_name": MAC_TAG, "draft": True, "prerelease": False,
+                                  "assets": [asset(p.name, b"tampered", 90 + i) for i, p in enumerate(paths)]})
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "does not match the verified output"):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
+    def test_the_draft_is_refused_without_the_publishing_credential(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GH_TOKEN", None)
+            with self.assertRaisesRegex(ValueError, "publishing credential"):
+                draft(TAG, self.out, FakeFeed(), lambda *a, **k: self.fail("must not create"), platform=MAC_PLATFORM)
+
+
+class AttachDetachTests(unittest.TestCase):
+    """The owner-gated feed steps. The zip and the feed are the draft's own assets; the target is the current latest release."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.zip_bytes = app_zip_bytes()
+        self.feed_bytes = latest_yml_bytes(self.zip_bytes)
+        self.old_assets = {"Companion-Setup-x64-0.18.0.exe": b"windows-installer", "latest.yml": b"windows-feed"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def feed(self, draft_assets=None, target_assets=None, latest=TAG_TARGET, target_draft=False):
+        draft_assets = [asset(BRIDGE_ZIP, self.zip_bytes, 101), asset(BRIDGE_FEED, self.feed_bytes, 102)] \
+            if draft_assets is None else draft_assets
+        target_assets = [asset(n, d, 200 + i) for i, (n, d) in enumerate(self.old_assets.items())] \
+            if target_assets is None else target_assets
+        releases = [{"id": 3, "tag_name": MAC_TAG, "draft": True, "prerelease": False, "assets": draft_assets},
+                    {"id": 4, "tag_name": TAG_TARGET, "draft": target_draft, "prerelease": False, "assets": target_assets}]
+        return FakeFeed(releases=releases, latest=latest)
+
+    def downloader(self, feed):
+        contents = {101: self.zip_bytes, 102: self.feed_bytes}
+
+        def download(repository, asset_id, path):
+            Path(path).write_bytes(contents[asset_id])
+        return download
+
+    def uploader(self, feed, log, after=None):
+        def upload(repository, tag, path):
+            data = Path(path).read_bytes()
+            log.append(Path(path).name)
+            feed.add_asset(tag, Path(path).name, data, 300 + len(log))
+            if after:
+                after(feed)
+        return upload
+
+    def attach(self, feed, log=None, after=None):
+        log = [] if log is None else log
+        return attach_mac(TAG, TAG_TARGET, self.folder / "attach", feed, self.downloader(feed), self.uploader(feed, log, after)), log
+
+    def test_attach_uploads_the_zip_first_and_the_feed_last_and_keeps_the_old_assets(self):
+        feed = self.feed()
+        result, log = self.attach(feed)
+        self.assertEqual(log, [BRIDGE_ZIP, BRIDGE_FEED])
+        self.assertEqual(result["attached"], [BRIDGE_ZIP, BRIDGE_FEED])
+        self.assertEqual(sorted(result["kept"]), sorted(self.old_assets))
+        names = [a["name"] for a in feed.release(TAG_TARGET)["assets"]]
+        self.assertEqual(sorted(names), sorted([*self.old_assets, BRIDGE_ZIP, BRIDGE_FEED]))
+
+    def test_attach_refuses_a_target_that_is_not_the_current_latest_release(self):
+        feed = self.feed(latest="v0.17.0")
+        log = []
+        with self.assertRaisesRegex(ValueError, "current latest published release"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, log))
+        self.assertEqual(log, [])
+
+    def test_attach_refuses_a_target_that_is_still_a_draft(self):
+        feed = self.feed(target_draft=True)
+        with self.assertRaisesRegex(ValueError, "exactly one published release"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, []))
+
+    def test_attach_refuses_when_the_target_already_has_one_of_the_two_names(self):
+        feed = self.feed(target_assets=[asset(BRIDGE_FEED, b"earlier", 9)])
+        log = []
+        with self.assertRaisesRegex(ValueError, "already has an asset"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, log))
+        self.assertEqual(log, [])
+
+    def test_attach_refuses_a_draft_with_any_asset_beyond_the_two(self):
+        feed = self.feed(draft_assets=[asset(BRIDGE_ZIP, self.zip_bytes, 101), asset(BRIDGE_FEED, self.feed_bytes, 102),
+                                       asset("extra.txt", b"x", 103)])
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, []))
+
+    def test_attach_refuses_when_there_is_no_mac_draft(self):
+        feed = self.feed()
+        feed.releases = [r for r in feed.releases if r["tag_name"] != MAC_TAG]
+        with self.assertRaisesRegex(ValueError, "No Mac bridge draft"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, []))
+
+    def test_attach_refuses_a_draft_asset_that_does_not_match_its_digest(self):
+        feed = self.feed()
+
+        def tampered(repository, asset_id, path):
+            Path(path).write_bytes(b"not what GitHub recorded")
+        with self.assertRaisesRegex(ValueError, "does not match the digest"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, tampered, self.uploader(feed, []))
+
+    def test_attach_refuses_when_a_pre_existing_asset_digest_changes_during_the_upload(self):
+        feed = self.feed()
+
+        def drift(feed_now):
+            release = feed_now.release(TAG_TARGET)
+            release["assets"][0]["digest"] = "sha256:" + sha256(b"changed by someone else")
+        with self.assertRaisesRegex(ValueError, "pre-existing asset changed"):
+            self.attach(feed, after=drift)
+
+    def test_attach_refuses_when_the_latest_release_moves_during_the_upload(self):
+        feed = self.feed()
+
+        def move(feed_now):
+            feed_now.latest = "v0.20.0"
+        with self.assertRaisesRegex(ValueError, "current latest published release"):
+            self.attach(feed, after=move)
+
+    def test_attach_refuses_an_existing_asset_that_has_no_sha256_digest(self):
+        feed = self.feed(target_assets=[{"id": 5, "name": "old.bin", "digest": None, "size": 1}])
+        with self.assertRaisesRegex(ValueError, "no usable sha256 digest"):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, []))
+
+    def test_attach_refuses_a_non_empty_folder(self):
+        feed = self.feed()
+        (self.folder / "a").mkdir()
+        (self.folder / "a" / "stale").write_text("x")
+        with self.assertRaises(ValueError):
+            attach_mac(TAG, TAG_TARGET, self.folder / "a", feed, self.downloader(feed), self.uploader(feed, []))
+
+    def test_detach_removes_only_the_two_mac_assets_and_keeps_the_rest_unchanged(self):
+        feed = self.feed(target_assets=[asset(n, d, 200 + i) for i, (n, d) in enumerate(self.old_assets.items())] + [
+            asset(BRIDGE_ZIP, self.zip_bytes, 401), asset(BRIDGE_FEED, self.feed_bytes, 402)])
+        before = {a["name"]: a["digest"] for a in feed.release(TAG_TARGET)["assets"] if a["name"] in self.old_assets}
+        result = detach_mac(TAG, TAG_TARGET, feed)
+        self.assertEqual(result["detached"], [BRIDGE_ZIP, BRIDGE_FEED])
+        deletes = [p for m, p in feed.calls if m == "DELETE"]
+        self.assertEqual(sorted(deletes), sorted([f"repos/{BRIDGE_DESTINATION}/releases/assets/401",
+                                                  f"repos/{BRIDGE_DESTINATION}/releases/assets/402"]))
+        after = {a["name"]: a["digest"] for a in feed.release(TAG_TARGET)["assets"]}
+        self.assertEqual(after, before)
+
+    def test_detach_takes_out_a_zip_left_alone_by_an_interrupted_attach(self):
+        feed = self.feed(target_assets=[*[asset(n, d, 200 + i) for i, (n, d) in enumerate(self.old_assets.items())],
+                                        asset(BRIDGE_ZIP, self.zip_bytes, 401)])
+        self.assertEqual(detach_mac(TAG, TAG_TARGET, feed)["detached"], [BRIDGE_ZIP])
+
+    def test_detach_refuses_when_the_target_has_no_mac_archive(self):
+        feed = self.feed()
+        with self.assertRaisesRegex(ValueError, "nothing to detach"):
+            detach_mac(TAG, TAG_TARGET, feed)
+        self.assertFalse([p for m, p in feed.calls if m == "DELETE"])
+
+    def test_detach_refuses_a_target_that_is_not_the_current_latest_release(self):
+        feed = self.feed(latest="v0.19.0", target_assets=[asset(BRIDGE_ZIP, self.zip_bytes, 401)])
+        with self.assertRaisesRegex(ValueError, "current latest published release"):
+            detach_mac(TAG, TAG_TARGET, feed)
+        self.assertFalse([p for m, p in feed.calls if m == "DELETE"])
+
+
+def latest_yml_bytes(zip_bytes):
+    return latest_mac_yml(VALUE, BRIDGE_ZIP, base64.b64encode(hashlib.sha512(zip_bytes).digest()).decode("ascii"),
+                          len(zip_bytes), "2026-12-07T09:30:00.000Z").encode()
+
+
+class MacRunnerCheckTests(unittest.TestCase):
+    """bridge_mac_check: the credential-free check on the runner. Its tools are injected, so these run anywhere."""
+
+    REQUIREMENT = 'identifier "com.aios.companion" and anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.calls = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_app(self, work, name, identifier):
+        app = Path(work) / name / "Companion.app"
+        (app / "Contents").mkdir(parents=True, exist_ok=True)
+        with open(app / "Contents" / "Info.plist", "wb") as target:
+            plistlib.dump({"CFBundleIdentifier": identifier}, target)
+        return app
+
+    def extract(self, identifier_for):
+        def extract(archive, work, name, runner):
+            return self.make_app(work, name, identifier_for(name))
+        return extract
+
+    def runner(self, fail=()):
+        def run(args):
+            self.calls.append(list(args))
+            if args[:3] == ["codesign", "-d", "-r-"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="designated => " + self.REQUIREMENT + "\n")
+            failing = any(f in args for f in fail)
+            return subprocess.CompletedProcess(args, 1 if failing else 0, stdout="", stderr="")
+        return run
+
+    def check(self, runner, identifier="com.aios.companion"):
+        return bridge_mac_check.check(self.folder / "bridge", VALUE, work=self.folder / "work", runner=runner,
+                                      download=lambda work, run: Path(work) / "old.zip",
+                                      extract=self.extract(lambda name: "com.aios.companion" if name == "old" else identifier))
+
+    def test_every_check_passes_and_the_new_app_is_checked_against_the_old_requirement(self):
+        results, requirement = self.check(self.runner())
+        self.assertEqual(requirement, self.REQUIREMENT)
+        self.assertTrue(all(passed for _, passed in results))
+        self.assertEqual(len(results), 7)
+        strict = ["codesign", "--verify", "--strict", "--deep", "-R=" + self.REQUIREMENT]
+        self.assertTrue(any(call[:len(strict)] == strict for call in self.calls))
+
+    def test_a_bridge_app_with_another_requirement_fails_that_check_only(self):
+        results, _ = self.check(self.runner(fail={"-R=" + self.REQUIREMENT}))
+        failed = [label for label, passed in results if not passed]
+        self.assertEqual(failed, ["bridge app satisfies 0.18.0's designated requirement"])
+
+    def test_gatekeeper_or_stapling_failures_are_reported_by_name(self):
+        results, _ = self.check(self.runner(fail={"--assess"}))
+        self.assertIn(("Gatekeeper accepts the bridge app", False), results)
+        results, _ = self.check(self.runner(fail={"validate"}))
+        self.assertIn(("notarisation ticket is stapled to the bridge app", False), results)
+
+    def test_a_different_bundle_identifier_fails_the_identifier_check(self):
+        results, _ = self.check(self.runner(), identifier="com.example.other")
+        self.assertIn(("bridge bundle identifier matches 0.18.0", False), results)
+
+    def test_a_requirement_that_codesign_does_not_print_stops_the_run(self):
+        def silent(args):
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        with self.assertRaisesRegex(RuntimeError, "designated requirement could not be read"):
+            self.check(silent)
+
+    def test_a_failed_download_stops_the_run_before_any_app_is_read(self):
+        def no_download(work, runner):
+            raise RuntimeError("the public 0.18.0 zip could not be downloaded")
+        with self.assertRaisesRegex(RuntimeError, "could not be downloaded"):
+            bridge_mac_check.check(self.folder / "bridge", VALUE, work=self.folder / "work", runner=self.runner(),
+                                   download=no_download, extract=self.extract(lambda n: "com.aios.companion"))
+
+    def test_the_printed_output_is_only_pass_and_fail_lines_and_the_public_requirement(self):
+        results = [("public 0.18.0 zip downloaded", True), ("Gatekeeper accepts the bridge app", False)]
+        out = io.StringIO()
+        with patch.object(bridge_mac_check, "check", return_value=(results, self.REQUIREMENT)), contextlib.redirect_stdout(out):
+            code = bridge_mac_check.main(["--bridge-dir", str(self.folder), "--version", VALUE])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, [f"Designated requirement of v0.18.0 (public): {self.REQUIREMENT}",
+                                 "PASS public 0.18.0 zip downloaded", "FAIL Gatekeeper accepts the bridge app"])
+
+    def test_an_exception_prints_a_fixed_message_without_its_text(self):
+        out = io.StringIO()
+        with patch.object(bridge_mac_check, "check", side_effect=RuntimeError("/secret/path leaked")), \
+                contextlib.redirect_stdout(out):
+            code = bridge_mac_check.main(["--bridge-dir", str(self.folder), "--version", VALUE])
+        self.assertEqual(code, 1)
+        self.assertNotIn("secret", out.getvalue())
+
+
+class MacWorkflowTests(unittest.TestCase):
+    RELEASE = yaml.safe_load((ROOT / ".github/workflows/bridge-release.yml").read_text(encoding="utf-8"))
+    FEED = yaml.safe_load((ROOT / ".github/workflows/bridge-mac-feed.yml").read_text(encoding="utf-8"))
+
+    def trigger(self, workflow):
+        return workflow.get("on", workflow.get(True))
+
+    def test_every_workflow_file_parses(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            with self.subTest(path=path.name):
+                self.assertIsInstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict)
+
+    def test_the_platform_input_defaults_to_windows_so_existing_dispatches_are_unchanged(self):
+        inputs = self.trigger(self.RELEASE)["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["platform"]["default"], "windows")
+        self.assertEqual(inputs["platform"]["options"], ["windows", "mac"])
+        self.assertEqual(set(self.trigger(self.RELEASE)), {"workflow_dispatch"})
+
+    def test_the_windows_job_runs_only_for_the_windows_platform_and_its_steps_are_unchanged(self):
+        job = self.RELEASE["jobs"]["bridge-windows"]
+        self.assertIn("inputs.platform == 'windows'", job["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        self.assertEqual(job["environment"], "release-signing")
+        self.assertEqual(len(job["steps"]), 20)
+
+    def test_the_mac_job_is_guarded_the_same_way_and_runs_on_macos_under_release_signing(self):
+        job = self.RELEASE["jobs"]["bridge-mac"]
+        self.assertIn("github.repository == 'AIOSCompanion/companion-builder'", job["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        self.assertIn("inputs.platform == 'mac'", job["if"])
+        self.assertEqual(job["runs-on"], "macos-15")
+        self.assertEqual(job["environment"], "release-signing")
+
+    def test_the_mac_job_order_is_fetch_then_pack_then_check_then_draft(self):
+        steps = self.RELEASE["jobs"]["bridge-mac"]["steps"]
+
+        def index(fragment):
+            return next(i for i, step in enumerate(steps) if fragment in step.get("run", ""))
+        self.assertLess(index('bridge_release.py" fetch-mac'), index('bridge_release.py" mac-pack'))
+        self.assertLess(index('bridge_release.py" mac-pack'), index("bridge_mac_check.py"))
+        self.assertLess(index("bridge_mac_check.py"), index('bridge_release.py" draft-mac'))
+
+    def test_the_publishing_token_is_only_in_the_mac_fetch_and_draft_steps(self):
+        steps = self.RELEASE["jobs"]["bridge-mac"]["steps"]
+        holders = [step.get("name") for step in steps if "PUBLISH_RELEASES_TOKEN" in str(step.get("env", {}))]
+        self.assertEqual(len(holders), 2)
+        for step in steps:
+            if "PUBLISH_RELEASES_TOKEN" in str(step.get("env", {})):
+                self.assertTrue(any(c in step["run"] for c in ('bridge_release.py" fetch-mac', 'bridge_release.py" draft-mac')))
+
+    def test_the_mac_check_and_pack_steps_hold_no_credential_but_the_read_only_token(self):
+        steps = {step.get("name"): step for step in self.RELEASE["jobs"]["bridge-mac"]["steps"]}
+        check = next(s for s in steps.values() if "bridge_mac_check.py" in s.get("run", ""))
+        self.assertEqual(check["env"], {"GH_TOKEN": "${{ github.token }}"})
+        pack = next(s for s in steps.values() if 'bridge_release.py" mac-pack' in s.get("run", ""))
+        self.assertNotIn("env", pack)
+
+    def test_the_mac_job_never_checks_out_private_source_or_builds_anything(self):
+        text = str(self.RELEASE["jobs"]["bridge-mac"])
+        self.assertNotIn('app_release.py" checkout', text)
+        self.assertNotIn("setup-go", text)
+        self.assertNotIn("package-bridge", text)
+
+    def test_the_mac_job_never_publishes_edits_or_marks_a_release_latest(self):
+        text = (ROOT / ".github/workflows/bridge-release.yml").read_text(encoding="utf-8")
+        for forbidden in ("release edit", "--draft=false", "--latest", "--prerelease=false", "release publish", "release upload"):
+            self.assertNotIn(forbidden, text)
+
+    def test_the_feed_workflow_is_dispatch_only_and_owner_gated(self):
+        self.assertEqual(set(self.trigger(self.FEED)), {"workflow_dispatch"})
+        inputs = self.trigger(self.FEED)["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["action"]["options"], ["attach", "detach"])
+        job = self.FEED["jobs"]["mac-feed"]
+        self.assertEqual(job["environment"], "release-signing")
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        self.assertEqual(self.FEED["permissions"], {"contents": "read"})
+
+    def test_the_feed_workflow_uses_the_publishing_token_only_in_its_two_steps_and_never_publishes(self):
+        text = (ROOT / ".github/workflows/bridge-mac-feed.yml").read_text(encoding="utf-8")
+        steps = self.FEED["jobs"]["mac-feed"]["steps"]
+        holders = [s for s in steps if "PUBLISH_RELEASES_TOKEN" in str(s.get("env", {}))]
+        self.assertEqual(len(holders), 2)
+        for forbidden in ("release edit", "--draft=false", "--latest", "--prerelease=false", "release publish", "release create"):
+            self.assertNotIn(forbidden, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,20 +10,33 @@ or made the latest release.
 The destination is named here, not read from a variable: the Go app's pipeline refuses this repository (app_release_identity), so
 only this module can address it, and only as a draft.
 
+Mac (darwin-arm64) needs no build: the Go release's own Developer-ID-signed, notarised and stapled zip is copied byte for byte
+into the bridge, with a latest-mac.yml in electron-updater's format. Its commands are the -mac ones below; the Mac bridge is a draft
+under its own tag (mac-bridge-v<version>) and reaches the feed only when attach-mac puts it into the current latest release.
+
 Commands (each runs inside run_sealed.py; the cause goes to the sealed log, never to the public one):
     bridge_release.py fetch   TAG APP_RELEASE_REPOSITORY  -> BRIDGE_INPUT_DIR (archive, receipt, checksum list)
     bridge_release.py build                              -> BRIDGE_OUT_DIR (installer, blockmap, latest.yml)
     bridge_release.py draft                              -> a draft release in BRIDGE_DESTINATION
+    bridge_release.py fetch-mac  TAG APP_RELEASE_REPOSITORY  -> BRIDGE_INPUT_DIR (Mac archive, receipt, checksum list)
+    bridge_release.py mac-pack                           -> BRIDGE_OUT_DIR (Companion-<v>-arm64-mac.zip, latest-mac.yml); no network
+    bridge_release.py draft-mac                          -> a draft mac-bridge-v<v> release in BRIDGE_DESTINATION
+    bridge_release.py attach-mac TAG TARGET_TAG          -> the two Mac assets added to TARGET_TAG (owner-gated workflow only)
+    bridge_release.py detach-mac TAG TARGET_TAG          -> those two assets removed again (owner-gated workflow only)
 """
 import base64
 import gzip
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import zipfile
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app_release_publish import api, releases_for, single_draft
@@ -34,10 +47,37 @@ GO_PLATFORM = "windows-amd64"
 GO_ARCHIVE = "Companion_{v}_windows_amd64.zip"
 GO_CHECKSUMS = "SHA256SUMS-windows-amd64.txt"
 BRIDGE_ASSETS = ("Companion-Setup-x64-{v}.exe", "Companion-Setup-x64-{v}.exe.blockmap", "latest.yml")
+MAC_PLATFORM = "darwin-arm64"
+MAC_ARCHIVE = "Companion_{v}_darwin_arm64.zip"
+MAC_CHECKSUMS = "SHA256SUMS-darwin-arm64.txt"
+MAC_ASSETS = ("Companion-{v}-arm64-mac.zip", "latest-mac.yml")
+# The value the 0.18.0 feed carried. The old updater compares it with the Darwin version of the Mac it runs on.
+MAC_MINIMUM_SYSTEM = "21.0.0"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 REPOSITORY = re.compile(r"AIOSCompanion/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+TARGET_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 NOTES = ("Bridge installer for the Go app, drafted by the release builder. Not published: the owner publishes it, and the "
          "electron-updater feed only serves a published release.")
+MAC_NOTES = ("Mac bridge for the Go app: the Go release's signed, notarised zip with a latest-mac.yml, drafted by the release "
+             "builder. Not published, and not the latest release. The owner attaches it to the current latest release.")
+
+
+class Platform(NamedTuple):
+    """One bridge's names. Windows and Mac differ only here; every check that can be shared is shared."""
+    archive: str
+    checksums: str
+    bridge: tuple
+    signing: object  # None: no signing requirement on the receipt; otherwise the receipt's signing value
+    draft_tag: str
+    title: str
+    notes: str
+
+
+PLATFORMS = {
+    GO_PLATFORM: Platform(GO_ARCHIVE, GO_CHECKSUMS, BRIDGE_ASSETS, None, "v{v}", "{v}", NOTES),
+    MAC_PLATFORM: Platform(MAC_ARCHIVE, MAC_CHECKSUMS, MAC_ASSETS, "signed-notarized", "mac-bridge-v{v}", "Mac bridge {v}",
+                           MAC_NOTES),
+}
 
 
 def bridge_version(tag):
@@ -62,17 +102,28 @@ def _raw_download(repository, asset_id, path):
         raise RuntimeError(f"asset download failed with exit {result.returncode}")
 
 
-def receipt_candidates():
-    """The Windows receipt names, highest generation first. A release publishes one per generation. The bridge takes the first
-    of these that names the release it is built from (select_receipt), so a newer release's older-generation copy never wins."""
-    return [RECEIPTS[GO_PLATFORM][generation] for generation in sorted(RECEIPTS[GO_PLATFORM], reverse=True)]
+def receipt_candidates(platform=GO_PLATFORM):
+    """The receipt names for the platform, highest generation first. A release publishes one per generation. The bridge takes the
+    first of these that names the release it is built from (select_receipt), so a newer release's older-generation copy never wins."""
+    return [RECEIPTS[platform][generation] for generation in sorted(RECEIPTS[platform], reverse=True)]
 
 
-def select_receipt(folder, tag):
+def _candidates(platform):
+    # Windows keeps the zero-argument call: the receipt tests hook receipt_candidates() with exactly that shape.
+    return receipt_candidates() if platform == GO_PLATFORM else receipt_candidates(platform)
+
+
+def _select(folder, tag, platform):
+    # Windows keeps the two-argument call the receipt tests hook; the other platforms name their platform.
+    return select_receipt(folder, tag) if platform == GO_PLATFORM else select_receipt(folder, tag, platform)
+
+
+def select_receipt(folder, tag, platform=GO_PLATFORM):
     """The receipt in folder that names this release by its tag and version, checked from the highest generation down. A receipt
-    that does not read is refused, and a release that no receipt names is refused. Receipts of other releases never match."""
+    that does not read is refused, and a release that no receipt names is refused. Receipts of other releases never match.
+    A Mac receipt must also name its platform and be signed and notarised: an unsigned or other-platform receipt is refused."""
     value = bridge_version(tag)
-    for name in receipt_candidates():
+    for name in _candidates(platform):
         path = Path(folder) / name
         if not path.is_file():
             continue
@@ -81,14 +132,27 @@ def select_receipt(folder, tag):
         except (ValueError, UnicodeDecodeError):
             raise ValueError(f"{name} is not a readable receipt") from None
         if isinstance(receipt, dict) and receipt.get("tag") == "v" + value and receipt.get("version") == value:
+            signing = PLATFORMS[platform].signing
+            if signing is not None and (receipt.get("platform") != platform or receipt.get("signing") != signing):
+                raise ValueError(f"{name} does not name a {platform} release that is {signing}")
             return name
     raise ValueError(f"No Go release receipt names {tag}")
 
 
-def fetch(tag, repository, out, request=api, download=_raw_download):
-    """Downloads the Go release's Windows archive, its checksum list and every receipt it publishes, and checks each against
-    GitHub's digest. The archive is checked against the checksum list. Returns [archive, the receipt that names this release,
-    checksum list]; a release that no receipt names is refused."""
+def checksum_entries(path):
+    """The name -> sha256 pairs of a SHA256SUMS list, as the Go pipeline writes it."""
+    listed = {}
+    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+        match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([^/\\]+)", line)
+        if match:
+            listed[match[2]] = match[1].lower()
+    return listed
+
+
+def fetch(tag, repository, out, request=api, download=_raw_download, platform=GO_PLATFORM):
+    """Downloads the Go release's archive for the platform, its checksum list and every receipt it publishes, and checks each
+    against GitHub's digest. The archive is checked against the checksum list. Returns [archive, the receipt that names this
+    release, checksum list]; a release that no receipt names is refused."""
     value = bridge_version(tag)
     if not REPOSITORY.fullmatch(repository or ""):
         raise ValueError("The Go release repository is not configured")
@@ -98,23 +162,18 @@ def fetch(tag, repository, out, request=api, download=_raw_download):
     out.mkdir(parents=True, exist_ok=True)
     release = single_draft_or_published(repository, tag, request)
     assets = {item.get("name"): item for item in release.get("assets", []) if isinstance(item, dict)}
-    archive, checksums = expected_names(value, (GO_ARCHIVE, GO_CHECKSUMS))
+    archive, checksums = expected_names(value, (PLATFORMS[platform].archive, PLATFORMS[platform].checksums))
     for name in (archive, checksums):
         if name not in assets:
             raise ValueError(f"The Go release has no {name}")
-    receipts = [name for name in receipt_candidates() if name in assets]
+    receipts = [name for name in _candidates(platform) if name in assets]
     for name in [archive, checksums, *receipts]:
         download(repository, assets[name]["id"], out / name)
         if assets[name].get("digest") != "sha256:" + digest(out / name):
             raise ValueError(f"{name} does not match the digest GitHub recorded for it")
-    listed = {}
-    for line in (out / checksums).read_text(encoding="utf-8-sig").splitlines():
-        match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([^/\\]+)", line)
-        if match:
-            listed[match[2]] = match[1].lower()
-    if listed.get(archive) != digest(out / archive):
+    if checksum_entries(out / checksums).get(archive) != digest(out / archive):
         raise ValueError("The archive does not match the Go release's checksum list")
-    return [archive, select_receipt(out, tag), checksums]
+    return [archive, _select(out, tag, platform), checksums]
 
 
 def single_draft_or_published(repository, tag, request):
@@ -126,11 +185,13 @@ def single_draft_or_published(repository, tag, request):
 
 
 def sha512_b64(path):
-    return base64.b64encode(hashlib.sha512(Path(path).read_bytes()).digest()).decode("ascii")
+    with open(path, "rb") as source:
+        return base64.b64encode(hashlib.file_digest(source, "sha512").digest()).decode("ascii")
 
 
-def parse_latest(text):
-    """The electron-updater feed the bridge writes: a version, one file (url, sha512, size), a path, a sha512 and a date."""
+def parse_latest(text, extra=()):
+    """The electron-updater feed the bridge writes: a version, one file (url, sha512, size), a path, a sha512 and a date.
+    extra names further top-level keys the feed must carry (the Mac feed's minimumSystemVersion); each is returned as read."""
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     fields = {}
     files = []
@@ -145,14 +206,47 @@ def parse_latest(text):
         else:
             key, _, value = line.partition(": ")
             fields[key] = value
-    if len(files) != 1 or set(fields) != {"version", "path", "sha512", "releaseDate"}:
+    if len(files) != 1 or set(fields) != {"version", "path", "sha512", "releaseDate", *extra}:
         raise ValueError("latest.yml does not have the electron-updater shape")
-    return {"version": fields["version"], "path": fields["path"], "sha512": fields["sha512"],
-            "releaseDate": fields["releaseDate"], "file": files[0]}
+    parsed = {"version": fields["version"], "path": fields["path"], "sha512": fields["sha512"],
+              "releaseDate": fields["releaseDate"], "file": files[0]}
+    parsed.update({key: fields[key] for key in extra})
+    return parsed
 
 
-def verify_outputs(out, value):
-    """The three outputs agree with each other and with electron-updater's format; any other file is refused."""
+def latest_mac_yml(value, name, sha, size, stamp):
+    """The Mac feed in electron-updater's format: one relative url, its sha512 and size, the path, and the minimum macOS."""
+    return (f"version: {value}\nfiles:\n  - url: {name}\n    sha512: {sha}\n    size: {size}\n"
+            f"path: {name}\nsha512: {sha}\nreleaseDate: '{stamp}'\nminimumSystemVersion: {MAC_MINIMUM_SYSTEM}\n")
+
+
+def _verify_mac_outputs(out, value):
+    """The Mac pair agrees with itself and with electron-updater's format: exactly the zip and the feed, the zip is a zip, and
+    the feed names it by a relative url with its sha512 and size."""
+    out = Path(out)
+    zip_name, feed_name = expected_names(value, PLATFORMS[MAC_PLATFORM].bridge)
+    present = sorted(p.name for p in out.iterdir())
+    if present != sorted([zip_name, feed_name]):
+        raise ValueError(f"The Mac bridge output must be exactly {sorted([zip_name, feed_name])}, not {present}")
+    archive = out / zip_name
+    if archive.is_symlink() or archive.stat().st_size == 0 or not zipfile.is_zipfile(archive):
+        raise ValueError("The Mac bridge archive is not a zip")
+    feed = parse_latest((out / feed_name).read_text(encoding="utf-8"), extra=("minimumSystemVersion",))
+    if feed["version"] != value or feed["path"] != zip_name or feed["file"]["url"] != zip_name:
+        raise ValueError("latest-mac.yml names another version or file")
+    if feed["sha512"] != sha512_b64(archive) or feed["file"]["sha512"] != feed["sha512"]:
+        raise ValueError("latest-mac.yml does not carry the archive's sha512")
+    if feed["file"].get("size") != str(archive.stat().st_size):
+        raise ValueError("latest-mac.yml does not carry the archive's size")
+    if feed["minimumSystemVersion"] != MAC_MINIMUM_SYSTEM:
+        raise ValueError("latest-mac.yml does not carry the minimum system version")
+    return {name: out / name for name in (zip_name, feed_name)}
+
+
+def verify_outputs(out, value, platform=GO_PLATFORM):
+    """The outputs agree with each other and with electron-updater's format; any other file is refused."""
+    if platform == MAC_PLATFORM:
+        return _verify_mac_outputs(out, value)
     out = Path(out)
     names = expected_names(value, BRIDGE_ASSETS)
     present = sorted(p.name for p in out.iterdir())
@@ -209,26 +303,40 @@ def build(env, run=subprocess.run):
     return verify_outputs(out, value)
 
 
-def draft(tag, out, request=api, create=subprocess.run):
-    """Creates the bridge draft. Refused when the destination already has this tag (draft or published) or is not the expected repo."""
-    value = bridge_version(tag)
+def _check_destination(request):
+    """The bridge destination is the updater's repository, public, not archived or disabled, owned by the organisation."""
     meta = request("GET", "repos/" + BRIDGE_DESTINATION)
     if (meta.get("full_name") != BRIDGE_DESTINATION or meta.get("private") is not False or meta.get("archived") is not False
             or meta.get("disabled") is not False or (meta.get("owner") or {}).get("login") != "AIOSCompanion"):
         raise ValueError("The bridge destination identity or visibility changed")
+
+
+def _bridge_tag_names(tag, platform):
+    """The release names that count as this bridge's. Windows keeps the Electron tag and its bare version; the Mac bridge's own
+    tag is used alone, so a Windows draft for the same version can neither block it nor be blocked by it."""
+    if platform == GO_PLATFORM:
+        return None
+    return {PLATFORMS[platform].draft_tag.format(v=bridge_version(tag))}
+
+
+def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM):
+    """Creates the bridge draft. Refused when the destination already has this tag (draft or published) or is not the expected repo."""
+    value = bridge_version(tag)
+    plan = PLATFORMS[platform]
+    _check_destination(request)
     latest_before = request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest").get("tag_name")
-    if releases_for(BRIDGE_DESTINATION, tag, request):
+    if releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)):
         raise ValueError("The bridge destination already has a release for this version; delete that draft first")
-    files = verify_outputs(out, value)
+    files = verify_outputs(out, value, platform=platform)
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         raise ValueError("The publishing credential is required to create the draft")
-    args = ["gh", "release", "create", f"v{value}", "--draft", "--repo", BRIDGE_DESTINATION, "--title", value,
-            "--notes", NOTES, *[str(path) for path in files.values()]]
+    args = ["gh", "release", "create", plan.draft_tag.format(v=value), "--draft", "--repo", BRIDGE_DESTINATION,
+            "--title", plan.title.format(v=value), "--notes", plan.notes, *[str(path) for path in files.values()]]
     result = create(args, env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
     if result.returncode:
         raise RuntimeError(f"gh release create failed with exit {result.returncode}")
-    found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request))
+    found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)))
     if found is None or found.get("draft") is not True or found.get("prerelease") is not False:
         raise ValueError("The created release is not an unpublished draft")
     assets = {item["name"]: item for item in found.get("assets", [])}
@@ -240,10 +348,134 @@ def draft(tag, out, request=api, create=subprocess.run):
     return {"draft_id": found.get("id"), "assets": sorted(assets)}
 
 
+def mac_pack(env, now=None):
+    """The Mac bridge from the verified Go archive: a byte-identical copy of the zip and a latest-mac.yml. No network, no build,
+    and no credential. The archive is checked against the checksum list and the receipt's own digest before it is copied."""
+    tag = env.get("TAG", "")
+    value = bridge_version(tag)
+    if env.get("GH_TOKEN") or env.get("PUBLISH_RELEASES_TOKEN"):
+        raise ValueError("The Mac pack must not hold a credential")
+    plan = PLATFORMS[MAC_PLATFORM]
+    inp = Path(env["BRIDGE_INPUT_DIR"]).resolve(strict=True)
+    archive, checksums = expected_names(value, (plan.archive, plan.checksums))
+    receipt = _select(inp, tag, MAC_PLATFORM)
+    source = inp / archive
+    if checksum_entries(inp / checksums).get(archive) != digest(source):
+        raise ValueError("The archive does not match the Go release's checksum list")
+    recorded = json.loads((inp / receipt).read_text(encoding="utf-8")).get("assets", {})
+    if not isinstance(recorded, dict) or recorded.get(archive) != digest(source):
+        raise ValueError("The archive does not match the digest its release receipt records")
+    out = Path(env["BRIDGE_OUT_DIR"])
+    if out.exists() and any(out.iterdir()):
+        raise ValueError("The bridge output folder must be empty")
+    out.mkdir(parents=True, exist_ok=True)
+    zip_name, feed_name = expected_names(value, plan.bridge)
+    shutil.copyfile(source, out / zip_name)
+    if digest(out / zip_name) != digest(source):
+        raise ValueError("The copied archive is not byte-identical to the verified archive")
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    feed = latest_mac_yml(value, zip_name, sha512_b64(out / zip_name), (out / zip_name).stat().st_size, stamp)
+    (out / feed_name).write_text(feed, encoding="utf-8", newline="\n")
+    return verify_outputs(out, value, platform=MAC_PLATFORM)
+
+
+def _published_latest(target_tag, request):
+    """The feed repository's current latest release, which must be the named target and must be published, not a draft."""
+    if not TARGET_TAG.fullmatch(target_tag or ""):
+        raise ValueError("The target must be a plain vX.Y.Z release tag")
+    if request("GET", f"repos/{BRIDGE_DESTINATION}/releases/latest").get("tag_name") != target_tag:
+        raise ValueError("The target is not the repository's current latest published release")
+    matches = releases_for(BRIDGE_DESTINATION, target_tag, request, names={target_tag})
+    if len(matches) != 1 or matches[0].get("draft") is not False:
+        raise ValueError("The target must be exactly one published release")
+    return matches[0]
+
+
+def _asset_digests(release):
+    """Every asset's name -> digest. An asset without a sha256 digest cannot be checked for drift, so it is refused."""
+    result = {}
+    for item in release.get("assets", []):
+        name, recorded = item.get("name"), item.get("digest")
+        if not isinstance(name, str) or not isinstance(recorded, str) or not recorded.startswith("sha256:") or name in result:
+            raise ValueError("A release asset has no usable sha256 digest; attach and detach refuse to proceed")
+        result[name] = recorded
+    return result
+
+
+def _gh_upload(repository, tag, path):
+    result = subprocess.run(["gh", "release", "upload", tag, str(path), "--repo", repository], env=dict(os.environ),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        raise RuntimeError(f"gh release upload failed with exit {result.returncode}")
+
+
+def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload=_gh_upload):
+    """Adds the Mac draft's two assets to the target release, which must be the current latest published release. The draft's
+    assets are downloaded and checked against GitHub's digests and the Mac output rules first. The zip goes up before the feed,
+    so the feed never names a file that is not there. Any pre-existing asset whose digest changes, or a latest release that
+    moves, is refused after the upload."""
+    value = bridge_version(tag)
+    plan = PLATFORMS[MAC_PLATFORM]
+    names = list(expected_names(value, plan.bridge))
+    _check_destination(request)
+    target = _published_latest(target_tag, request)
+    before = _asset_digests(target)
+    if set(names) & set(before):
+        raise ValueError("The target already has an asset with one of the Mac bridge's names")
+    found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, MAC_PLATFORM)))
+    if found is None or found.get("draft") is not True:
+        raise ValueError("No Mac bridge draft exists for this version")
+    draft_assets = {item["name"]: item for item in found.get("assets", [])}
+    if sorted(draft_assets) != sorted(names):
+        raise ValueError(f"The Mac bridge draft must carry exactly {sorted(names)}")
+    out = Path(out)
+    if out.exists() and any(out.iterdir()):
+        raise ValueError("The attach folder must be empty")
+    out.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        download(BRIDGE_DESTINATION, draft_assets[name]["id"], out / name)
+        if draft_assets[name].get("digest") != "sha256:" + digest(out / name):
+            raise ValueError(f"{name} does not match the digest GitHub recorded for it")
+    verify_outputs(out, value, platform=MAC_PLATFORM)
+    for name in names:
+        upload(BRIDGE_DESTINATION, target_tag, out / name)
+    after = _asset_digests(_published_latest(target_tag, request))
+    for name, recorded in before.items():
+        if after.get(name) != recorded:
+            raise ValueError(f"A pre-existing asset changed during the attach: {name}")
+    for name in names:
+        if after.get(name) != "sha256:" + digest(out / name):
+            raise ValueError(f"{name} on the target is not the verified asset")
+    return {"attached": names, "kept": sorted(before)}
+
+
+def detach_mac(tag, target_tag, request=api):
+    """Removes the Mac bridge's two assets from the target again. Only those names are deleted, and only from the current latest
+    published release; every other asset's digest must be unchanged afterwards."""
+    value = bridge_version(tag)
+    names = list(expected_names(value, PLATFORMS[MAC_PLATFORM].bridge))
+    _check_destination(request)
+    target = _published_latest(target_tag, request)
+    before = _asset_digests(target)
+    if names[0] not in before:
+        raise ValueError("The target has no Mac bridge archive for this version; nothing to detach")
+    ids = {item["name"]: item["id"] for item in target.get("assets", [])}
+    detached = [name for name in names if name in before]
+    for name in detached:
+        request("DELETE", f"repos/{BRIDGE_DESTINATION}/releases/assets/{ids[name]}")
+    after = _asset_digests(_published_latest(target_tag, request))
+    if any(name in after for name in detached):
+        raise ValueError("A detached asset is still on the target")
+    for name, recorded in before.items():
+        if name not in detached and after.get(name) != recorded:
+            raise ValueError(f"A pre-existing asset changed during the detach: {name}")
+    return {"detached": detached}
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        print("usage: bridge_release.py fetch|build|draft", file=sys.stderr)
+        print("usage: bridge_release.py fetch|build|draft|fetch-mac|mac-pack|draft-mac|attach-mac|detach-mac", file=sys.stderr)
         return 2
     env = dict(os.environ)
     try:
@@ -257,6 +489,21 @@ def main(argv=None):
         elif command == "draft":
             result = draft(env.get("TAG", ""), env["BRIDGE_OUT_DIR"])
             print(f"Draft created in the bridge destination: {result['assets']}")
+        elif command == "fetch-mac":
+            names = fetch(env.get("TAG", ""), env.get("APP_RELEASE_REPOSITORY", ""), env["BRIDGE_INPUT_DIR"], platform=MAC_PLATFORM)
+            print("Verified Go release inputs: " + ", ".join(names))
+        elif command == "mac-pack":
+            files = mac_pack(env)
+            print("Packed Mac bridge outputs: " + ", ".join(sorted(p.name for p in files.values())))
+        elif command == "draft-mac":
+            result = draft(env.get("TAG", ""), env["BRIDGE_OUT_DIR"], platform=MAC_PLATFORM)
+            print(f"Mac draft created in the bridge destination: {result['assets']}")
+        elif command == "attach-mac":
+            result = attach_mac(env.get("TAG", ""), env.get("TARGET_TAG", ""), env["BRIDGE_ATTACH_DIR"])
+            print(f"Attached Mac bridge assets: {result['attached']}; kept {len(result['kept'])} existing asset(s) unchanged")
+        elif command == "detach-mac":
+            result = detach_mac(env.get("TAG", ""), env.get("TARGET_TAG", ""))
+            print(f"Detached Mac bridge assets: {result['detached']}")
         else:
             raise ValueError("unknown command")
         return 0

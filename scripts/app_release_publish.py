@@ -40,9 +40,11 @@ def api(method, path, payload=None):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def releases_for(repository, tag, request):
-    """Every release in the destination carrying this tag, drafts included (the credential can push)."""
-    names = {tag, version(tag)}
+def releases_for(repository, tag, request, names=None):
+    """Every release in the destination carrying this tag, drafts included (the credential can push).
+
+    names, when given, replaces the tag and its bare version: the Mac bridge's own tag is not a new-app version tag."""
+    names = {tag, version(tag)} if names is None else set(names)
     found = []
     for page in range(1, LISTING_PAGES + 1):
         batch = request("GET", f"repos/{repository}/releases?per_page={PAGE_SIZE}&page={page}")
