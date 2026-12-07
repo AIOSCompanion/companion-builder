@@ -213,6 +213,71 @@ unconfigured target or failed native checks stop the release. After these gates
 are available, an owner-reviewed main dispatch must prove both native rows and
 the final draft before relying on this route.
 
+## Mac bridge for the Electron updater (old Macs)
+
+Macs on the Electron 0.18.0 app poll the updater's feed, `AIOSCompanion/aios-companion-releases`, for `latest-mac.yml`. The Go app
+is not in that feed, so the bridge puts the Go Mac build into it. No build happens: `bridge-release.yml` with `platform` = `mac`
+(job `bridge-mac`, `macos-15`, `release-signing`) does this:
+
+1. `fetch-mac` takes the Go release's `Companion_<v>_darwin_arm64.zip`, `SHA256SUMS-darwin-arm64.txt` and receipt
+   `companion-release-darwin-arm64.json`. Each file must match GitHub's digest; the archive must match the checksum list and the
+   receipt's own digest; the receipt must name this tag and version, platform `darwin-arm64` and signing `signed-notarized`.
+2. `mac-pack` (no network, no credential) writes exactly two files: `Companion-<v>-arm64-mac.zip`, a byte-identical copy of the
+   archive, and `latest-mac.yml` in electron-updater's format: one relative `url`, its `sha512` and `size`, `path`, `sha512`,
+   `releaseDate`, and `minimumSystemVersion: 21.0.0`, the value the 0.18.0 feed carries.
+3. The check (`scripts/bridge_mac_check.py`, read-only token, no signing or publishing credential) reads the public 0.18.0 zip, fails
+   closed unless its size and sha512 are the pinned values from the 0.18.0 feed, and then requires that the bridge app satisfies 0.18.0's designated requirement, has the same bundle identifier and the feed's version as
+   its `CFBundleShortVersionString`, passes `codesign --verify --strict --deep`, Gatekeeper (`spctl`) and `xcrun stapler validate`.
+   It prints PASS/FAIL lines and the public requirement only.
+4. `draft-mac` creates a draft release tagged `mac-bridge-v<v>`, titled `Mac bridge <v>`. It never uses `v<v>`, so a Windows bridge
+   draft for the same version cannot collide with it. A draft or published release with that tag is refused, and the update is
+   refused if `releases/latest` moves.
+
+**Feed rule.** electron-updater reads only the latest published release. A Mac draft is therefore never published as a release of
+its own: it would become the latest release and the Windows `latest.yml` would disappear from the feed. The owner runs
+`bridge-mac-feed.yml` (dispatch only, `release-signing` approval) with `target_tag` = the repository's current latest published
+release. The actions:
+- `attach` adds the zip, then `latest-mac.yml`, and refuses any name the target already holds.
+- `replace` adds the new zip and replaces `latest-mac.yml` with `--clobber`, which removes the old feed before it uploads. The old
+  zip is kept, but no command re-points the feed back to it: the result names the replaced feed's archive, sha512 and size, so the
+  owner can restore that feed by hand (the feed's text is not kept). If the feed upload fails after the old feed was removed, the
+  message says the feed is missing; re-running `replace` then uploads the feed alone, because the archive is already there with the
+  draft's digest.
+- `detach` removes this version's feed first, then its zip, and nothing else. It accepts any published target, so an orphan left
+  by an interrupted attach can be cleaned up. A feed that names another archive is left alone. A feed is removed only when its
+  sha512 and size match the archive it names, which is checked against GitHub's recorded size before the download.
+
+Before each upload, the target is re-checked as the latest release, so a move aborts before the feed is uploaded. A failure after
+an upload says which assets this run left on the target, and to remove them with `detach`.
+
+Not automated: an updater run of 0.18.0 against the bridge on macOS. The Windows bridge has one (`scripts/bridge_e2e.py`); the Mac
+path has none, so the one-Mac test below is the check before the owner attaches.
+
+**Carry-over.** A Windows bridge draft copies the Mac feed of the current latest release (its `latest-mac.yml` and the zip it
+names, zip first) into the new draft, so publishing that draft does not remove the Mac feed. The feed is read in both shapes: the
+bridge's own, and the 0.18.0 feed, whose entries are unindented and which also lists a dmg. The feed is copied as the release has
+it, so a 0.18.0-shaped feed still lists its dmg, which the Windows release does not carry. Whether the updater ignores that entry
+is not verified. If the feed fails verification, no Windows draft is created.
+
+**One-Mac checklist (publishes nothing to the feed).** Use a Mac on 0.18.0 and the draft's zip
+(`gh release download mac-bridge-v<v> --repo AIOSCompanion/aios-companion-releases --pattern Companion-<v>-arm64-mac.zip`).
+Before step 1, check the designated requirement: `codesign -d -r- /Applications/Companion.app`, then
+`codesign --verify --strict --deep -R="<that text>"` on the new app unpacked with `ditto -x -k`. Record each item as pass, fail, or notes.
+
+1. Back up `~/Library/Application Support/Companion` first. Notes:
+2. Quit 0.18.0, replace `/Applications/Companion.app` with the new app, launch. Is a "bring over your conversations" import offer shown?
+   If the old runtime is missing, what is the exact message (expected `legacy_app_missing`)? Record the text:
+3. Do settings, API keys and memories show?
+4. Is the old data folder still intact afterwards (compare with the backup)?
+5. Does sign-in work, and does the Go app start without the old Electron files?
+
+Old conversation history stays on disk (`~/Library/Application Support/Companion`) and is imported in a later release; keep that folder.
+
+Updater mechanism (optional, on a copy only): pointing a packaged 0.18.0 at a local feed means editing its `app-update.yml`, which
+invalidates the bundle signature. Such a run proves that the updater parses this feed and that the hash checks pass on the copy. It
+does not prove that the signed app accepts the swap, that the GitHub feed serves the file, or how Squirrel.Mac treats the original
+signature. I have not verified whether 0.18.0 accepts an environment override for its feed URL.
+
 ## Before the first release
 
 1. Merge the engine's desktop and settings work into the tag's commit: the build

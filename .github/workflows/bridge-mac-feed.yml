@@ -1,0 +1,96 @@
+name: Mac bridge feed attach or detach (owner-approved)
+
+# Puts the Mac bridge's two assets (the zip and latest-mac.yml) into the feed repository's CURRENT latest published release, or takes
+# them out again. electron-updater reads the latest release only, so this is the step that makes a Mac update visible to old Macs.
+# It is dispatch-only and gated by the release-signing environment, whose required reviewer is the owner: no automatic run exists.
+# It never creates, publishes, edits or tags a release. The tag is an explicit input and must be the current latest published one.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Reviewed version tag (vX.Y.Z) of the Go app whose Mac draft (mac-bridge-vX.Y.Z) is to be attached or detached
+        required: true
+        type: string
+      target_tag:
+        description: A published release tag of the feed repository. attach and replace require it to be the CURRENT latest release (for example v0.18.0); detach accepts any published release
+        required: true
+        type: string
+      action:
+        description: attach adds the two assets to target_tag (refuses any name it holds); replace adds a new zip and replaces the feed (target_tag must hold a feed); detach removes this version's two assets from any published target_tag
+        required: true
+        type: choice
+        options: [attach, replace, detach]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-bridge-feed-${{ inputs.target_tag }}
+  cancel-in-progress: false
+
+jobs:
+  mac-feed:
+    name: Mac bridge feed ${{ inputs.action }} (owner-approved)
+    if: github.repository == 'AIOSCompanion/companion-builder' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release-signing
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+      LOG_RECIPIENT: ${{ vars.TEST_LOG_RECIPIENT }}
+      GOTOOLCHAIN: local
+    steps:
+      - name: Check out the trusted public builder at this workflow commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Export the attach folder
+        run: echo "BRIDGE_ATTACH_DIR=$RUNNER_TEMP/bridge-attach" >> "$GITHUB_ENV"
+      - name: Protect the trusted scripts before any release asset is handled
+        run: python -I -B scripts/app_release_snapshot.py "$RUNNER_TEMP/trusted"
+      - name: Import the team public log key
+        env:
+          TEST_LOG_PUBLIC_KEY: ${{ vars.TEST_LOG_PUBLIC_KEY }}
+        run: printf '%s\n' "$TEST_LOG_PUBLIC_KEY" | gpg --batch --import >/dev/null 2>&1
+      - name: Attach the Mac bridge's two assets to the current latest release (zip first, feed last)
+        if: inputs.action == 'attach'
+        env:
+          GH_TOKEN: ${{ secrets.PUBLISH_RELEASES_TOKEN }}
+        run: >-
+          python -I -B "$RUNNER_TEMP/trusted/run_sealed.py" --name attach-mac-bridge
+          --log-dir "$RUNNER_TEMP/bridge-logs" --
+          python -I -B "$RUNNER_TEMP/trusted/bridge_release.py" attach-mac
+      - name: Replace the Mac feed with a new zip (the old zip is kept; the feed is clobbered)
+        if: inputs.action == 'replace'
+        env:
+          GH_TOKEN: ${{ secrets.PUBLISH_RELEASES_TOKEN }}
+        run: >-
+          python -I -B "$RUNNER_TEMP/trusted/run_sealed.py" --name replace-mac-feed
+          --log-dir "$RUNNER_TEMP/bridge-logs" --
+          python -I -B "$RUNNER_TEMP/trusted/bridge_release.py" replace-mac
+      - name: Detach the Mac bridge's two assets (feed first, then the archive)
+        if: inputs.action == 'detach'
+        env:
+          GH_TOKEN: ${{ secrets.PUBLISH_RELEASES_TOKEN }}
+        run: >-
+          python -I -B "$RUNNER_TEMP/trusted/run_sealed.py" --name detach-mac-bridge
+          --log-dir "$RUNNER_TEMP/bridge-logs" --
+          python -I -B "$RUNNER_TEMP/trusted/bridge_release.py" detach-mac
+      - name: Verify the trusted snapshot before retaining logs
+        if: always()
+        run: python -I -B "$RUNNER_TEMP/trusted/snapshot_trusted.py" verify --dest "$RUNNER_TEMP/trusted"
+      - name: Retain encrypted logs only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-mac-feed-logs
+          path: ${{ runner.temp }}/bridge-logs/*.gpg
+          retention-days: 1
+          if-no-files-found: ignore
