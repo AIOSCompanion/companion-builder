@@ -451,7 +451,19 @@ def draft(tag, out, request=api, create=subprocess.run, platform=GO_PLATFORM, do
                 "--title", plan.title.format(v=value), "--notes", plan.notes, *[str(path) for path in shipped.values()]]
         result = create(args, env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
         if result.returncode:
-            raise RuntimeError(f"gh release create failed with exit {result.returncode}")
+            # gh can fail after it has made the draft: look for one, and name it, so that the owner can delete it.
+            try:
+                partial = releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform))
+            except Exception:
+                raise RuntimeError(f"gh release create failed with exit {result.returncode}; the destination could not be checked "
+                                   "for a leftover draft") from None
+            if len(partial) == 1:
+                note = _leftover(plan, value, partial[0])
+            elif partial:
+                note = "More than one release carries the tag; check the destination's releases page"
+            else:
+                note = "No draft was left behind."
+            raise RuntimeError(f"gh release create failed with exit {result.returncode}. {note}")
         found = single_draft(releases_for(BRIDGE_DESTINATION, tag, request, names=_bridge_tag_names(tag, platform)))
         if found is None or found.get("draft") is not True or found.get("prerelease") is not False:
             raise ValueError("The created release is not an unpublished draft. " + _leftover(plan, value, found))
@@ -582,10 +594,13 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
     draft_assets = {item["name"]: item for item in found.get("assets", [])}
     if sorted(draft_assets) != sorted(names):
         raise ValueError(f"The Mac bridge draft must carry exactly {sorted(names)}")
+    draft_zip_digest = draft_assets.get(zip_name, {}).get("digest")
     recovering = False
     if replace:
         if zip_name in before:
-            if before[zip_name] != draft_assets[zip_name]["digest"]:
+            if not isinstance(draft_zip_digest, str) or not draft_zip_digest.startswith("sha256:"):
+                raise ValueError("The Mac bridge draft's archive has no sha256 digest to compare with; nothing uploaded")
+            if before[zip_name] != draft_zip_digest:
                 raise ValueError("The target holds an archive with this version's name that is not the draft's; nothing uploaded")
             recovering = True
         elif feed_name not in before:
@@ -610,15 +625,20 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
     uploaded = []
     try:
         for name in to_upload:
-            _still_latest(target_tag, request, uploaded)
+            current = _asset_digests(_still_latest(target_tag, request, uploaded))
+            if name == feed_name and current.get(zip_name) != draft_zip_digest:
+                # The last look before the feed: the archive the feed will name must still be the draft's.
+                raise _left(target_tag, uploaded, f"{zip_name} on the target is missing or is not the draft's before the feed "
+                                                  "upload, so the feed was not uploaded")
             try:
                 upload(BRIDGE_DESTINATION, target_tag, out / name, clobber=clobber_feed and name == feed_name)
             except Exception as error:
                 if name == feed_name and clobber_feed:
                     raise _left(target_tag, uploaded,
-                                f"The feed upload failed ({type(error).__name__}) after --clobber removed the old feed, so "
-                                f"{feed_name} is MISSING from the target. To recover, re-run replace-mac with the same TAG and "
-                                f"TARGET_TAG: the archive is already there with the draft's digest, so only the feed is uploaded") \
+                                f"The feed upload failed ({type(error).__name__}). With --clobber, gh may have failed before it "
+                                f"removed the old feed or after the new one landed, so {feed_name} may be MISSING from the target. "
+                                f"To recover, re-run replace-mac with the same TAG and TARGET_TAG, whichever it is: the archive "
+                                f"is already there with the draft's digest, and the re-run uploads the feed again") \
                         from None
                 raise _left(target_tag, uploaded, f"An upload failed ({type(error).__name__})") from None
             uploaded.append(name)
@@ -634,7 +654,7 @@ def attach_mac(tag, target_tag, out, request=api, download=_raw_download, upload
     except FeedLeftBehind:
         raise
     except Exception as error:
-        raise _left(target_tag, uploaded, f"The check after the uploads failed ({type(error).__name__}: {error})") from None
+        raise _left(target_tag, uploaded, f"A check around the uploads failed ({type(error).__name__}: {error})") from None
     return {"attached": to_upload, "kept": sorted(before), "replaced": replaced, "recovered": recovering}
 
 
@@ -719,8 +739,13 @@ def main(argv=None):
             print(f"Attached Mac bridge assets: {result['attached']}; kept {len(result['kept'])} existing asset(s) unchanged")
         elif command == "replace-mac":
             result = attach_mac(env.get("TAG", ""), env.get("TARGET_TAG", ""), env["BRIDGE_ATTACH_DIR"], replace=True)
-            previous = result["replaced"]["archive"] if result["replaced"] else "none (recovery: the archive was already there)"
-            print(f"Replaced the Mac feed: uploaded {result['attached']}; previous archive kept: {previous}")
+            replaced = result["replaced"]
+            if replaced:
+                detail = (f"the replaced feed named {replaced['archive']} (sha512 {replaced['sha512']}, size {replaced['size']}); "
+                          "that archive is kept")
+            else:
+                detail = "no feed was on the target (recovery: the archive was already there)"
+            print(f"Replaced the Mac feed: uploaded {result['attached']}; {detail}")
         elif command == "detach-mac":
             result = detach_mac(env.get("TAG", ""), env.get("TARGET_TAG", ""))
             print(f"Detached Mac bridge assets: {result['detached']}")

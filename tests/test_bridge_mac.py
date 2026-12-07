@@ -349,6 +349,28 @@ class MacDraftTests(unittest.TestCase):
         with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), self.assertRaisesRegex(ValueError, "published release already carries"):
             draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
 
+    def test_a_failed_create_that_left_a_draft_names_it_by_tag_and_id_and_keeps_the_gh_error(self):
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            feed.releases.append({"id": 11, "tag_name": MAC_TAG, "draft": True, "prerelease": False, "assets": []})
+            return subprocess.CompletedProcess(args, 1)
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(RuntimeError, r"gh release create failed with exit 1\. The draft mac-bridge-v0\.20\.6 "
+                                                     r"\(id 11\) was created and can be deleted"):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
+    def test_a_failed_create_with_no_draft_left_says_so(self):
+        feed = FakeFeed()
+
+        def create(args, **kwargs):
+            return subprocess.CompletedProcess(args, 1)
+
+        with patch.dict(os.environ, {"GH_TOKEN": "test-only"}), \
+                self.assertRaisesRegex(RuntimeError, r"gh release create failed with exit 1\. No draft was left behind\."):
+            draft(TAG, self.out, feed, create, platform=MAC_PLATFORM)
+
     def test_a_created_draft_that_is_a_prerelease_names_the_draft_by_tag_and_id(self):
         feed = FakeFeed()
 
@@ -588,6 +610,29 @@ class AttachDetachTests(unittest.TestCase):
             self.attach(feed, log=log, replace=True)
         self.assertEqual(log, [])
 
+    def test_the_archive_changing_before_the_feed_upload_aborts_before_the_feed(self):
+        feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 210)]))
+
+        def download(repository, asset_id, path):
+            if asset_id == 101:  # the draft's archive is read before any upload; the target's archive changes here
+                next(a for a in feed.release(TAG_TARGET)["assets"] if a["name"] == BRIDGE_ZIP)["digest"] = \
+                    "sha256:" + sha256(b"replaced by someone else")
+            self.download(repository, asset_id, path)
+        log = []
+        with self.assertRaisesRegex(ValueError, "is missing or is not the draft's before the feed upload") as refused:
+            self.attach(feed, log=log, replace=True, download=download)
+        self.assertEqual(log, [])
+        self.assertNotIn(BRIDGE_FEED, [a["name"] for a in feed.release(TAG_TARGET)["assets"]])
+        self.assertIn(f"left on {TAG_TARGET}: none.", str(refused.exception))
+
+    def test_a_draft_archive_without_a_sha256_digest_is_refused_by_name_not_with_a_key_error(self):
+        draft_zip = asset(BRIDGE_ZIP, self.zip_bytes, 101)
+        draft_zip["digest"] = None
+        feed = self.feed(draft_assets=[draft_zip, self.put(BRIDGE_FEED, self.feed_bytes, 102)],
+                         target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 210)]))
+        with self.assertRaisesRegex(ValueError, "has no sha256 digest to compare with"):
+            self.attach(feed, replace=True)
+
     def test_replace_recovers_when_the_archive_is_there_with_the_draft_digest_and_the_feed_is_not(self):
         feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 210)]))
         result, log = self.attach(feed, replace=True)
@@ -602,11 +647,12 @@ class AttachDetachTests(unittest.TestCase):
         old_feed = latest_mac_yml("0.19.0", OLD_ZIP, base64.b64encode(hashlib.sha512(old_zip).digest()).decode("ascii"),
                                   len(old_zip), "2026-11-20T00:00:00.000Z").encode()
         feed = self.feed(target_assets=self.target_assets([(OLD_ZIP, old_zip, 210), (BRIDGE_FEED, old_feed, 211)]))
-        with self.assertRaisesRegex(ValueError, "is MISSING from the target") as refused:
+        with self.assertRaisesRegex(ValueError, "may be MISSING from the target") as refused:
             self.attach(feed, replace=True, fail_on=BRIDGE_FEED)
         message = str(refused.exception)
         self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}.", message)
         self.assertIn("re-run replace-mac", message)
+        self.assertIn("whichever it is", message)
         names = [a["name"] for a in feed.release(TAG_TARGET)["assets"]]
         self.assertIn(BRIDGE_ZIP, names)
         self.assertNotIn(BRIDGE_FEED, names)
@@ -615,15 +661,18 @@ class AttachDetachTests(unittest.TestCase):
         self.assertEqual(log, [(BRIDGE_FEED, False)])
         self.assertTrue(result["recovered"])
 
-    def test_a_failure_while_checking_after_the_uploads_still_names_what_was_left(self):
+    def test_a_failure_while_checking_still_names_what_was_left(self):
         def lose_a_digest(feed_now):
             for item in feed_now.release(TAG_TARGET)["assets"]:
                 if item["name"] == BRIDGE_ZIP:
                     item["digest"] = None
         feed = self.feed()
-        with self.assertRaisesRegex(ValueError, "The check after the uploads failed") as refused:
-            self.attach(feed, after=lose_a_digest)
-        self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}, {BRIDGE_FEED}", str(refused.exception))
+        log = []
+        with self.assertRaisesRegex(ValueError, "A check around the uploads failed") as refused:
+            self.attach(feed, log=log, after=lose_a_digest)
+        # The lost digest is seen by the check before the feed upload, so the feed is never sent.
+        self.assertEqual(log, [(BRIDGE_ZIP, False)])
+        self.assertIn(f"left on {TAG_TARGET}: {BRIDGE_ZIP}.", str(refused.exception))
 
     def test_detach_removes_the_feed_first_then_the_archive_and_nothing_else(self):
         feed = self.feed(target_assets=self.target_assets([(BRIDGE_ZIP, self.zip_bytes, 401), (BRIDGE_FEED, self.feed_bytes, 402)]))
@@ -1050,6 +1099,28 @@ def write_mac_pack(folder):
     env = {"TAG": TAG, "BRIDGE_INPUT_DIR": str(inp), "BRIDGE_OUT_DIR": str(folder)}
     mac_pack(env, now=STAMP)
     return folder
+
+
+class ReplaceReportTests(unittest.TestCase):
+    def test_the_replace_command_prints_the_replaced_feed_archive_sha512_and_size(self):
+        result = {"attached": [BRIDGE_FEED], "kept": [], "replaced": {"archive": OLD_ZIP, "sha512": "abc==", "size": "42"},
+                  "recovered": False}
+        out = io.StringIO()
+        env = {"TAG": TAG, "TARGET_TAG": TAG_TARGET, "BRIDGE_ATTACH_DIR": "unused"}
+        with patch.dict(os.environ, env), patch.object(bridge_release, "attach_mac", return_value=result), \
+                contextlib.redirect_stdout(out):
+            code = bridge_release.main(["replace-mac"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"the replaced feed named {OLD_ZIP} (sha512 abc==, size 42); that archive is kept", out.getvalue())
+
+    def test_the_recovery_run_says_no_feed_was_replaced(self):
+        result = {"attached": [BRIDGE_FEED], "kept": [], "replaced": None, "recovered": True}
+        out = io.StringIO()
+        env = {"TAG": TAG, "TARGET_TAG": TAG_TARGET, "BRIDGE_ATTACH_DIR": "unused"}
+        with patch.dict(os.environ, env), patch.object(bridge_release, "attach_mac", return_value=result), \
+                contextlib.redirect_stdout(out):
+            bridge_release.main(["replace-mac"])
+        self.assertIn("no feed was on the target", out.getvalue())
 
 
 class MacWorkflowTests(unittest.TestCase):
