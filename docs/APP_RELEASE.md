@@ -226,26 +226,34 @@ is not in that feed, so the bridge puts the Go Mac build into it. No build happe
    archive, and `latest-mac.yml` in electron-updater's format: one relative `url`, its `sha512` and `size`, `path`, `sha512`,
    `releaseDate`, and `minimumSystemVersion: 21.0.0`, the value the 0.18.0 feed carries.
 3. The check (`scripts/bridge_mac_check.py`, read-only token, no signing or publishing credential) reads the public 0.18.0 zip and
-   requires that the bridge app satisfies 0.18.0's designated requirement, has the same bundle identifier, passes
-   `codesign --verify --strict --deep`, Gatekeeper (`spctl`) and `xcrun stapler validate`. It prints PASS/FAIL lines and the public
-   requirement only.
+   requires that the bridge app satisfies 0.18.0's designated requirement, has the same bundle identifier and the feed's version as
+   its `CFBundleShortVersionString`, passes `codesign --verify --strict --deep`, Gatekeeper (`spctl`) and `xcrun stapler validate`.
+   It prints PASS/FAIL lines and the public requirement only.
 4. `draft-mac` creates a draft release tagged `mac-bridge-v<v>`, titled `Mac bridge <v>`. It never uses `v<v>`, so a Windows bridge
    draft for the same version cannot collide with it. A draft or published release with that tag is refused, and the update is
    refused if `releases/latest` moves.
 
 **Feed rule.** electron-updater reads only the latest published release. A Mac draft is therefore never published as a release of
 its own: it would become the latest release and the Windows `latest.yml` would disappear from the feed. The owner runs
-`bridge-mac-feed.yml` (action `attach`, dispatch only, `release-signing` approval) with `target_tag` = the repository's current
-latest published release. That adds the zip first and `latest-mac.yml` last, after checking that no asset of the target already
-has either name. It then re-reads the release and refuses if any pre-existing asset digest changed or the latest tag moved.
-Action `detach` removes only those two assets again.
+`bridge-mac-feed.yml` (dispatch only, `release-signing` approval) with `target_tag` = the repository's current latest published
+release. The actions:
+- `attach` adds the zip, then `latest-mac.yml`, and refuses any name the target already holds.
+- `replace` adds the new zip and replaces `latest-mac.yml` (`--clobber`). The old zip is kept, so a rollback stays possible. The
+  result names the replaced feed's archive, sha512 and size.
+- `detach` removes this version's feed first, then its zip, and nothing else. It accepts any published target, so an orphan left
+  by an interrupted attach can be cleaned up. A feed that names another archive is left alone.
+
+Before each upload, the target is re-checked as the latest release, so a move aborts before the feed is uploaded. A failure after
+an upload says which assets this run left on the target, and to remove them with `detach`.
 
 Not automated: an updater run of 0.18.0 against the bridge on macOS. The Windows bridge has one (`scripts/bridge_e2e.py`); the Mac
 path has none, so the one-Mac test below is the check before the owner attaches.
 
 **Carry-over.** A Windows bridge draft copies the Mac feed of the current latest release (its `latest-mac.yml` and the zip it
-names, zip first) into the new draft, so publishing that draft does not remove the Mac feed. If that feed fails verification, no
-Windows draft is created.
+names, zip first) into the new draft, so publishing that draft does not remove the Mac feed. The feed is read in both shapes: the
+bridge's own, and the 0.18.0 feed, whose entries are unindented and which also lists a dmg. The feed is copied as the release has
+it, so a 0.18.0-shaped feed still lists its dmg, which the Windows release does not carry. Whether the updater ignores that entry
+is not verified. If the feed fails verification, no Windows draft is created.
 
 **One-Mac checklist (publishes nothing to the feed).** Use a Mac on 0.18.0 and the draft's zip
 (`gh release download mac-bridge-v<v> --repo AIOSCompanion/aios-companion-releases --pattern Companion-<v>-arm64-mac.zip`).

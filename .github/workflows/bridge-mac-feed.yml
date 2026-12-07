@@ -12,14 +12,14 @@ on:
         required: true
         type: string
       target_tag:
-        description: The feed repository's CURRENT latest published release tag (for example v0.18.0); refused otherwise
+        description: A published release tag of the feed repository. attach and replace require it to be the CURRENT latest release (for example v0.18.0); detach accepts any published release
         required: true
         type: string
       action:
-        description: attach adds the two assets to target_tag; detach removes them again
+        description: attach adds the two assets to target_tag (refuses any name it holds); replace adds a new zip and replaces the feed (target_tag must hold a feed); detach removes this version's two assets from any published target_tag
         required: true
         type: choice
-        options: [attach, detach]
+        options: [attach, replace, detach]
 
 permissions:
   contents: read
@@ -67,7 +67,15 @@ jobs:
           python -I -B "$RUNNER_TEMP/trusted/run_sealed.py" --name attach-mac-bridge
           --log-dir "$RUNNER_TEMP/bridge-logs" --
           python -I -B "$RUNNER_TEMP/trusted/bridge_release.py" attach-mac
-      - name: Detach the Mac bridge's two assets from the latest release
+      - name: Replace the Mac feed with a new zip (the old zip is kept; the feed is clobbered)
+        if: inputs.action == 'replace'
+        env:
+          GH_TOKEN: ${{ secrets.PUBLISH_RELEASES_TOKEN }}
+        run: >-
+          python -I -B "$RUNNER_TEMP/trusted/run_sealed.py" --name replace-mac-feed
+          --log-dir "$RUNNER_TEMP/bridge-logs" --
+          python -I -B "$RUNNER_TEMP/trusted/bridge_release.py" replace-mac
+      - name: Detach the Mac bridge's two assets (feed first, then the archive)
         if: inputs.action == 'detach'
         env:
           GH_TOKEN: ${{ secrets.PUBLISH_RELEASES_TOKEN }}

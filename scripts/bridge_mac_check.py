@@ -63,9 +63,20 @@ def designated_requirement(app, runner=run):
     return found[0].strip()
 
 
-def bundle_identifier(app):
+def bundle_info(app):
+    """(CFBundleIdentifier, CFBundleShortVersionString) from the app's Info.plist."""
     with open(app / "Contents" / "Info.plist", "rb") as source:
-        return plistlib.load(source).get("CFBundleIdentifier")
+        info = plistlib.load(source)
+    return info.get("CFBundleIdentifier"), info.get("CFBundleShortVersionString")
+
+
+def feed_version(bridge_dir):
+    """The version the bridge's own latest-mac.yml names, read as the feed writes it."""
+    match = re.search(r"^version: ([0-9]+\.[0-9]+\.[0-9]+)$", (Path(bridge_dir) / "latest-mac.yml").read_text(encoding="utf-8"),
+                      re.MULTILINE)
+    if not match:
+        raise RuntimeError("the bridge feed names no version")
+    return match[1]
 
 
 def check(bridge_dir, version, work=None, runner=run, download=download_old, extract=extract_app):
@@ -81,8 +92,11 @@ def check(bridge_dir, version, work=None, runner=run, download=download_old, ext
         results.append(("designated requirement read from 0.18.0", True))
         new_zip = Path(bridge_dir) / f"Companion-{version}-arm64-mac.zip"
         new_app = extract(new_zip, work, "new", runner)
-        results.append(("bridge bundle identifier matches 0.18.0",
-                        bundle_identifier(new_app) == bundle_identifier(old_app) and bool(bundle_identifier(new_app))))
+        new_identifier, new_short = bundle_info(new_app)
+        old_identifier, _ = bundle_info(old_app)
+        results.append(("bridge bundle identifier matches 0.18.0", bool(new_identifier) and new_identifier == old_identifier))
+        results.append(("bridge app version matches the feed version",
+                        bool(new_short) and new_short == feed_version(bridge_dir) == version))
         results.append(("bridge app satisfies 0.18.0's designated requirement",
                         runner(["codesign", "--verify", "--strict", "--deep", "-R=" + requirement, str(new_app)]).returncode == 0))
         results.append(("bridge app code signature verifies (strict, deep)",
