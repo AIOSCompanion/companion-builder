@@ -288,7 +288,7 @@ class MacDraftTests(unittest.TestCase):
     def creating(self, feed, created):
         def create(args, **kwargs):
             created["args"] = args
-            paths = [Path(a) for a in args if Path(a).is_file()]
+            paths = [Path(a) for a in args if os.path.isfile(a)]
             feed.releases.append({"id": 7, "tag_name": args[3], "draft": True, "prerelease": False,
                                   "assets": [asset(p.name, p.read_bytes(), 70 + i) for i, p in enumerate(paths)]})
             return subprocess.CompletedProcess(args, 0)
@@ -339,7 +339,7 @@ class MacDraftTests(unittest.TestCase):
         feed = FakeFeed()
 
         def create(args, **kwargs):
-            paths = [Path(a) for a in args if Path(a).is_file()]
+            paths = [Path(a) for a in args if os.path.isfile(a)]
             feed.releases.append({"id": 8, "tag_name": MAC_TAG, "draft": False, "prerelease": False,
                                   "assets": [asset(p.name, p.read_bytes(), 80 + i) for i, p in enumerate(paths)]})
             return subprocess.CompletedProcess(args, 0)
@@ -352,7 +352,7 @@ class MacDraftTests(unittest.TestCase):
         feed = FakeFeed()
 
         def create(args, **kwargs):
-            paths = [Path(a) for a in args if Path(a).is_file()]
+            paths = [Path(a) for a in args if os.path.isfile(a)]
             feed.releases.append({"id": 9, "tag_name": MAC_TAG, "draft": True, "prerelease": False,
                                   "assets": [asset(p.name, b"tampered", 90 + i) for i, p in enumerate(paths)]})
             return subprocess.CompletedProcess(args, 0)
@@ -642,7 +642,7 @@ def serve(contents):
 def windows_creating(feed, created):
     def create(args, **kwargs):
         created.setdefault("calls", []).append(args)
-        paths = [Path(a) for a in args if Path(a).is_file()]
+        paths = [Path(a) for a in args if os.path.isfile(a)]
         # Recorded here, while the files exist: a carry-over folder is removed once draft() returns.
         created["names"] = [p.name for p in paths]
         created["files"] = {p.name: p.read_bytes() for p in paths}
